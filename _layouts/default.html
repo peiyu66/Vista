@@ -1,3 +1,7 @@
+{%- assign is_product_home = false -%}
+{%- if page.url == '/' or page.url == '/README.en.html' -%}
+  {%- assign is_product_home = true -%}
+{%- endif -%}
 <!doctype html>
 <html lang="{{ page.lang | default: site.lang | default: 'zh-Hant' }}">
 <head>
@@ -5,12 +9,23 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   {% seo %}
   <link rel="stylesheet" href="{{ '/assets/css/style.css' | relative_url }}?v={{ site.github.build_revision }}">
+  {% if is_product_home %}
+  <style>
+    .markdown-body .vista-brand { display: flex; align-items: center; gap: 1.1rem; }
+    .markdown-body .vista-brand img { flex: none; width: 4rem; height: 4rem; border-radius: .95rem; }
+  </style>
+  {% endif %}
 </head>
 <body>
   <main class="container-lg px-3 my-5 markdown-body">
     {% assign home = '/' %}{% if page.lang == 'en' %}{% assign home = '/README.en.html' %}{% endif %}
     {% unless page.url == home %}<p><a href="{{ home | relative_url }}">Vista</a></p>{% endunless %}
-    {{ content }}
+    {% if is_product_home %}
+      {%- capture vista_heading -%}<h1 id="vista" class="vista-brand"><img src="{{ '/assets/branding/vista-app-icon.png' | relative_url }}" width="64" height="64" alt="">Vista</h1>{%- endcapture -%}
+      {{ content | replace_first: '<h1 id="vista">Vista</h1>', vista_heading }}
+    {% else %}
+      {{ content }}
+    {% endif %}
     <footer class="border-top border-gray-light mt-5 pt-3">
       <a href="https://github.com/peiyu66/Vista">GitHub</a>
     </footer>
