@@ -242,12 +242,18 @@ public struct VRFilenameHints: Equatable, Sendable {
         let layouts:[VRLayout]=[(side,VRLayout.sideBySide),(over,.overUnder),(mono,.mono)].compactMap{$0.0 ? $0.1:nil}
         result.layoutConflict=layouts.count>1
         if layouts.count==1 {result.values.layout=layouts[0]}
-        // Bare movie-title numbers are ambiguous. Require explicit VR/degree notation or a separate VR/layout token.
-        let context=tokens.contains("vr") || side || over
+        let fisheye = !tokens.isDisjoint(with:["fisheye","魚眼"])
+        // Bare movie-title numbers are ambiguous without an independent VR, layout, or fish-eye token.
+        let context=tokens.contains("vr") || side || over || fisheye
         let p180 = !tokens.isDisjoint(with:["vr180","180vr","180°"]) || (context && tokens.contains("180"))
         let p360 = !tokens.isDisjoint(with:["vr360","360vr","360°"]) || (context && tokens.contains("360"))
-        result.projectionConflict=p180 && p360
-        if p180 != p360 {result.values.projection=p180 ? .equirectangular180:.equirectangular360}
+        // Fish-eye already means the supported 180° model; a 180° label is compatible, but 360° is not.
+        result.projectionConflict=p360 && (p180 || fisheye)
+        if !result.projectionConflict {
+            if fisheye {result.values.projection = .equidistantFisheye180}
+            else if p180 {result.values.projection = .equirectangular180}
+            else if p360 {result.values.projection = .equirectangular360}
+        }
         return result
     }
 }

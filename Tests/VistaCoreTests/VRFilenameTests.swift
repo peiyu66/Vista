@@ -28,7 +28,45 @@ struct VRFilenameTests {
         #expect(value.values.layout == nil && value.values.projection == nil)
         let explicit=VRDimensionResolver.resolve(metadata:.init(projection:.equirectangular360,layout:.mono),filename:"SBS_OU_180_360.mp4")
         #expect(explicit.values.projection == .equirectangular360 && explicit.values.layout == .mono)
-        #expect(VRFilenameHints.parse("film_fisheye.mp4").values.projection == nil)
+    }
+    @Test func fishEyeTokensAndCompatible180Labels() {
+        for name in ["film.FISHEYE.mp4", "影片_魚眼.mp4", "film_fisheye_VR180.mp4", "film_fisheye_180°.mp4", "film_fisheye_180.mp4"] {
+            let value=VRDimensionResolver.resolve(filename:name)
+            #expect(value.values.projection == .equidistantFisheye180)
+            #expect(value.values.layout == .sideBySide)
+            #expect(value.projectionOrigin == .filename && value.layoutOrigin == .fallback)
+        }
+        let over=VRDimensionResolver.resolve(filename:"film_fisheye_TB.mp4")
+        #expect(over.values == .init(projection:.equidistantFisheye180,layout:.overUnder))
+        for name in ["myfisheye.mp4", "魚眼鏡頭.mp4", "film.fisheye"] {
+            #expect(VRFilenameHints.parse(name).values.projection == nil)
+        }
+    }
+    @Test func fishEyeConflictsWith360ButDoesNotBlockLayout() {
+        for name in ["film_fisheye_VR360_MONO.mp4", "film_fisheye_360°_MONO.mp4", "film_魚眼_360_MONO.mp4"] {
+            let value=VRDimensionResolver.resolve(filename:name)
+            #expect(value.values.projection == nil && value.projectionOrigin == .unresolved)
+            #expect(value.values.layout == .mono && value.layoutOrigin == .filename)
+        }
+    }
+    @Test func playbackChoiceCanOpenFishEyeWithoutSavingManualFormat() {
+        var choice=VRFormatChoice()
+        choice.filename="film_fisheye_SBS.mp4"
+        #expect(choice.confirmed && !choice.hasManual)
+        #expect(choice.format.settings.projection == .equidistantFisheye180)
+        choice.filename="film_fisheye_360_SBS.mp4"
+        #expect(!choice.confirmed)
+        choice.manualDimensions = .init(projection:.equidistantFisheye180)
+        #expect(choice.confirmed && choice.hasManual)
+    }
+    @Test func fishEyeDoesNotOverrideMetadataOrSavedManualProjection() {
+        let metadata=VRDimensionResolver.resolve(metadata:.init(projection:.equirectangular360),filename:"film_fisheye_OU.mp4")
+        #expect(metadata.values == .init(projection:.equirectangular360,layout:.overUnder))
+        #expect(metadata.projectionOrigin == .metadata)
+        let manual=VRDimensionResolver.resolve(manual:.init(projection:.equirectangular180),
+                                                metadata:.init(projection:.equirectangular360),filename:"film_魚眼_360_MONO.mp4")
+        #expect(manual.values == .init(projection:.equirectangular180,layout:.mono))
+        #expect(manual.projectionOrigin == .manual)
     }
 }
 
