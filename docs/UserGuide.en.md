@@ -8,6 +8,12 @@
 
 Add an SMB server using credentials you are authorized to use, or authorize a local folder through the system picker. You can create shortcuts to frequently used folders. Connection settings are saved; SMB passwords are stored separately in the system Keychain. Removing a source does not delete the original videos.
 
+## File browsing (1.0.1 and later)
+
+- **Fit to Contents** sizes columns using currently loaded entries. Drag a divider to adjust the column manually. Very long names may still wrap or be shortened in the middle.
+- If your SMB source supports writing Finder tags, pinch and hold the tag cell for a video. Pick a suggestion or choose **New Tag**. The × beside an applied tag removes it from the file. The × beside a suggestion only hides it; enter the same name using **New Tag** to add it again.
+- To delete a video, enable **Show Delete Option** in the SMB source settings, swipe left on its row, and confirm. The server still controls permission. Do not assume it moves deleted files to Trash. Removing a shortcut or connection does not delete videos.
+
 ## Demo videos
 
 Download a [demo video](DemoVideo.en.md) and follow the steps on that page to play it in Vista. The waterfall clip is a 360° monoscopic panorama, not side-by-side stereo; the download page also provides its source and license.
@@ -23,6 +29,8 @@ Choose 180°, 360°, or centered equidistant fisheye projection, and mono, side-
 Tap the background once to show or hide the controller, double-tap to return the controller to its default position, and pinch and hold to reset the video direction. Grab the bottom drag bar to move the controller. Look at the control you want to use: the timeline thumb seeks within the video, while the bottom drag bar moves the controller.
 
 Returning the controller to its default position samples the headset’s current position and orientation again, supporting changes between sitting and reclining. Resetting the video direction is separate from repositioning the controller; resetting video angles only clears the direction offsets. Looking upward beyond the configured threshold applies a viewing adjustment. This does not identify your body posture.
+
+In 1.0.1 and later, choosing Previous or Next in the playback controller keeps the current video center. Choosing a video from the file list sets its center from the current viewing direction.
 
 ## Format and playback limits
 

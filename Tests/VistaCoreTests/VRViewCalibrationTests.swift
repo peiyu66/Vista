@@ -120,12 +120,12 @@ struct VRControllerPlacementTests {
         #expect(abs(hypot(extreme.x,extreme.z)-2.2)<0.00001)
         #expect(abs(extreme.y+0.83)<0.00001)
         #expect(VRControllerPlacement.constrained([-.infinity, 0, 0]) == .zero)
-        // A small unconstrained drag retains its displacement at the new front-right origin.
-        let delta=SIMD3<Float>(-0.1,0.2,0.1)
+        // A small outward drag stays above the minimum radial distance.
+        let delta=SIMD3<Float>(0.04,0.2,-0.04)
         let moved = origin + VRControllerPlacement.constrained(delta)
         #expect(simd_distance(moved,origin+delta)<0.001)
         #expect(moved.z<0 && moved.x>0)
-        #expect(abs(hypot(origin.x,origin.z)-hypot(Float(0.65),Float(1.5)))<0.001)
+        #expect(abs(hypot(origin.x,origin.z)-hypot(Float(0.65),Float(1.5))*Float(2.0/3.0))<0.001)
     }
 }
 
@@ -378,7 +378,7 @@ struct ControllerContinuityTests {
         #expect(await source.calls == 1)
     }
 
-    @Test func adjacentFilesReevaluateRatherThanAccumulateOrReuseOffset() async {
+    @Test func freshBrowserEntriesReevaluateRatherThanReuseOffset() async {
         let calibration = VRViewCalibration(), source = PoseSource(nil)
         for (pitch, expected): (Float, Double) in [(.pi / 3, 15), (0, 0), (.pi / 2, 15)] {
             calibration.resetForNewFile()
@@ -388,6 +388,51 @@ struct ControllerContinuityTests {
             #expect(calibration.automaticPitchDegrees == expected)
         }
         #expect(await source.calls == 3)
+    }
+
+    @Test func adjacentNavigationPreservesCenterWhileApplyingBothFormatUpdates() async {
+        let calibration=VRViewCalibration()
+        let entry=pose(yaw:0.35,pitch:.pi/3,roll:0.1,position:[1,1.3,2])
+        let source=PoseSource(entry)
+        #expect(await calibration.capture(using:source))
+        var settings=VRSettings()
+        settings.yawDegrees=15;settings.pitchDegrees = -12;settings.rollDegrees=5
+        let expected=videoOrientation(calibration,manual:settings).vector
+        let savedControllerRevision=calibration.controllerRevision
+        let lookingAtController=pose(yaw:1.1,position:[3,1.3,2])
+        await source.change(lookingAtController)
+        for layout:VRLayout in [.sideBySide,.overUnder,.mono] {
+            calibration.retainCenterForAdjacentFile()
+            var metadata=VRSettings()
+            metadata.layout=layout;metadata.projection = .equirectangular360
+            settings=VRFormat(metadata).applying(to:settings)
+            settings=VRFormat(metadata).applying(to:settings)
+            #expect(settings.layout==layout && settings.projection == .equirectangular360)
+            #expect(calibration.pose?.position==entry.position)
+            #expect(calibration.automaticPitchDegrees==15)
+            #expect(calibration.controllerRevision==savedControllerRevision)
+            #expect(videoOrientation(calibration,manual:settings).vector==expected)
+            #expect(!(await calibration.capture(using:source)))
+        }
+        #expect(await source.calls==1)
+        calibration.resetForNewFile()
+        settings=VRFormat(settings).settings
+        #expect(await calibration.capture(using:source))
+        #expect(calibration.pose?.position==lookingAtController.position)
+        #expect(calibration.automaticPitchDegrees==0)
+        #expect(settings.yawDegrees==0 && settings.pitchDegrees==0 && settings.rollDegrees==0)
+    }
+
+    @Test func latePoseAfterAdjacentNavigationDoesNotMoveFallbackCenter() async {
+        let calibration=VRViewCalibration(), source=GatedPoseSource()
+        let pending=Task {await calibration.capture(using:source)}
+        await source.waitUntilStarted()
+        calibration.retainCenterForAdjacentFile()
+        await source.complete(pose(yaw:1))
+        #expect(!(await pending.value))
+        #expect(calibration.pose==nil && calibration.status == .unavailable)
+        calibration.requestRecenter()
+        #expect(await calibration.capture(using:PoseSource(pose(yaw:0.5))))
     }
 
     @Test func manualRecenterKeepsPreviousBasisOnFailureAndReevaluatesCompensationOnSuccess() async {

@@ -323,6 +323,9 @@ struct NativeVideoDeliveryDiagnostics {
 
 /// Controlled AVPlayer candidate. No claim about the internal decoder identity.
 @MainActor public final class NativePlaybackSession {
+ #if os(visionOS)
+ let displayRetirementWitness:DisplayRetirementWitness? = DisplayRetirementMode.selected.releasesUpstream ? DisplayRetirementWitness():nil
+ #endif
  public enum State:Equatable,Sendable {case preparing,playing,waiting,paused,seeking,ended}
  public enum Failure:Error,Equatable {case source,stalled,player,unsupported}
  public let decoderDescription=VistaL10n.text("解碼方式：系統管理（未知）")
@@ -902,7 +905,9 @@ struct NativeVideoDeliveryDiagnostics {
   #endif
   if issued {observeWait(.beforeResume);recordWaitResume(cause:2);player.play()}
   #if VISTA_EARLY_SEEK_PLAY
+  #if DEBUG || VISTA_DIAGNOSTICS
   if seeking,issued {mp4SeekTrace?.record(.earlyPlayCommand,fields:[.rate:selectedSpeed,.detail:3])}
+  #endif
   #endif
   emitIntent(.command,before:before,issued:issued)
   return true
@@ -991,7 +996,9 @@ struct NativeVideoDeliveryDiagnostics {
   #if VISTA_EARLY_SEEK_PLAY
   let issued=active && player != nil
   if issued {player?.play()}
+  #if DEBUG || VISTA_DIAGNOSTICS
   if seeking,issued {mp4SeekTrace?.record(.earlyPlayCommand,fields:[.rate:selectedSpeed,.detail:2])}
+  #endif
   emitIntent(.command,before:before,issued:issued)
   #else
   if !seeking {player?.play()};emitIntent(.command,before:before,issued:!seeking && player != nil)
@@ -1067,11 +1074,18 @@ struct NativeVideoDeliveryDiagnostics {
    guard self.active,self.seekGeneration==id else{return}
    let before=self.probeSnapshot();self.acceptIntentCommand(.seek)
    let issued = !self.paused
-   if issued {player.play();seekTrace.record(.earlyPlayCommand,fields:[.rate:self.selectedSpeed,.detail:1])}
+   if issued {
+    player.play()
+    #if DEBUG || VISTA_DIAGNOSTICS
+    seekTrace.record(.earlyPlayCommand,fields:[.rate:self.selectedSpeed,.detail:1])
+    #endif
+   }
    self.emitIntent(.command,before:before,issued:issued)
   },completionObserved:{ finished in
+   #if DEBUG || VISTA_DIAGNOSTICS
    // Captured at the callback, before MainActor continuation scheduling.
    seekTrace.record(.seekCompletionCallback,fields:[.outcome:finished ? 1:0],boundary:true)
+   #endif
   })
   #else
   let finished=await player.seek(to:CMTime(seconds:target,preferredTimescale:60000),toleranceBefore:CMTime(seconds:min(1,max(0,maximumBackward)),preferredTimescale:60000),toleranceAfter:CMTime(seconds:min(1,max(0,maximumForward)),preferredTimescale:60000))
@@ -1245,6 +1259,9 @@ struct NativeVideoDeliveryDiagnostics {
      memoryDiagnostics.pressureMonitored=true;memoryPressureSource=pressure;pressure.resume()
     }else{throw VLCPlaybackError.source}
     let driver=VLCPlaybackDriver();vlcDriver=driver;vlcPrefetchActivity=nil
+    #if os(visionOS)
+    displayRetirementWitness?.begin(2);driver.displayRetirementWitness=displayRetirementWitness
+    #endif
     driver.clearPresentation=clearVLCPresentation;driver.drainPresentation=drainVLCPresentation
     driver.onPrefetchActivityChanged={ [weak self] in self?.updatePrefetchActivity() }
     driver.seekSourceSnapshot={ [weak self] in self?.prefetchSource?.seekDiagnosticSnapshot() }
@@ -1293,6 +1310,9 @@ struct NativeVideoDeliveryDiagnostics {
      memoryDiagnostics.pressureMonitored=true;memoryPressureSource=pressure;pressure.resume()
     } else {throw MKVPlaybackError.failure(VistaL10n.text("此 MKV 來源尚未支援。"))}
     let driver=MKVPlaybackDriver();mkvDriver=driver;running=true
+    #if os(visionOS)
+    displayRetirementWitness?.begin(3) // This non-VLC branch has no close witness; remain unconfirmed.
+    #endif
     let observationSource=mkvSourceKind
     driver.onObservation = { fields in
      var fields=fields;fields["mkvSourceKind"]=observationSource
@@ -1325,6 +1345,9 @@ struct NativeVideoDeliveryDiagnostics {
   terminalLogValues=nil;stallNotifications=0;stallResumes=0;timeoutReason=0
   memoryDiagnostics=PlaybackMemoryDiagnostics()
   interruptBufferingWait();automaticSpeedPolicy.reset()
+  #if os(visionOS)
+  displayRetirementWitness?.begin(1)
+  #endif
   running=true;prepared=false;active=true;stallRecovery.clear();sourceFailed=false;paused=startPaused;seeking=false;selectedSpeed=1;frameSession=UUID()
   recoverySource=source as? any PlaybackRecoveryControlling;observedSourceRecovery=false
   finalPrefetchMetrics=nil;prefetchSource=source as? PlaybackPrefetchSource
@@ -1483,7 +1506,7 @@ struct NativeVideoDeliveryDiagnostics {
     if let hostLead,hostLead.isFinite {latestOutput.validity |= 16;latestOutput.hostLead=hostLead}
     var returnedFramePTS:Double?
     var outputPolled=false,copiedFramePTS:Double?
-    #if VISTA_EARLY_SEEK_PLAY
+    #if VISTA_EARLY_SEEK_PLAY && (DEBUG || VISTA_DIAGNOSTICS)
     if seeking,let outputTime {
      // Non-consuming observation only. A positive result has no seek-generation
      // identity and must not be treated as a valid frame for the requested target.
@@ -1591,5 +1614,8 @@ struct NativeVideoDeliveryDiagnostics {
   let old=bridge;bridge=nil;old?.onReadFailure=nil;old?.onReadProgress=nil;old?.onRangeBegin=nil;old?.onRangeEnd=nil
   await old?.stop()
   item=nil;player=nil;asset=nil;seeking=false;running=false
+  #if os(visionOS)
+  displayRetirementWitness?.closed(true)
+  #endif
  }
 }

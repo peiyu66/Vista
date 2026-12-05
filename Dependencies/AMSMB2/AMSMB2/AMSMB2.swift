@@ -819,6 +819,126 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         }
     }
 
+    /// Removes one confirmed regular file using the same handle that was inspected.
+    /// Never follows a final symlink, retries the mutation, or recurses.
+    public func removeConfirmedRegularFile(atPath path: String, size: Int64, modifiedAt: Date, createdAt: Date?) async throws -> Bool {
+        try await withCheckedThrowingContinuation { continuation in
+            with(completionHandler: { continuation.resume(with: $0) }) { client in
+                try client.withThreadSafeContext { _ in
+                    let file = try SMB2FileHandle(
+                        path: path, desiredAccess: [.delete, .fileReadAttributes],
+                        shareAccess: [.read, .delete], createDisposition: .open,
+                        createOptions: [.nonDirectoryFile, .openReparsePoint], on: client
+                    )
+                    defer { file.close() }
+                    var attributes = [URLResourceKey: any Sendable]()
+                    try file.readOnlyOperation { try file.fstat() }.populateResourceValue(&attributes)
+                    guard attributes[.fileResourceTypeKey] as? URLFileResourceType == .regular,
+                          (attributes[.fileSizeKey] as? NSNumber)?.int64Value == size,
+                          attributes[.contentModificationDateKey] as? Date == modifiedAt,
+                          createdAt == nil || attributes[.creationDateKey] as? Date == createdAt else { return false }
+                    try file.readOnlyOperation {
+                        try file.setInfo(smb2_file_disposition_info(delete_pending: 1), infoClass: .disposition)
+                    }
+                    try file.closeReadOnlyThrowing()
+                    return true
+                }
+            }
+        }
+    }
+
+    public enum FinderTagStreamFailure: Error, Sendable {
+        case unsafePath, targetChanged, streamTooLarge, unsafeReplacement, unconfirmed
+        case unconfirmedAfterSMBFailure(SMB2OperationFailure)
+    }
+
+    /// Update via the Finder-tag named stream only; the base file is opened for attributes, never for writing.
+    /// Read/merge/verify while denying concurrent SMB writers to the same stream.
+    public func updateFinderTagStream(atPath path: String, size: Int64, modifiedAt: Date, createdAt: Date?,
+                                      replacing transform: @escaping @Sendable (Data?) throws -> Data?) async throws -> Data? {
+        let segments = path.split(separator:"/",omittingEmptySubsequences:false)
+        guard !segments.isEmpty, segments.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".."
+            && !$0.contains(":") && !$0.contains("\\") && !$0.contains("\0") }) else {
+            throw FinderTagStreamFailure.unsafePath
+        }
+        let bound = 16_384
+        return try await withCheckedThrowingContinuation { continuation in
+            with(completionHandler: { continuation.resume(with: $0) }) { client in
+                try client.withThreadSafeContext { _ in
+                    let base = try SMB2FileHandle(path:path, desiredAccess:[.fileReadAttributes],
+                        shareAccess:[.read,.write],createDisposition:.open,
+                        createOptions:[.nonDirectoryFile,.openReparsePoint],on:client)
+                    defer {try? base.closeReadOnlyThrowing()}
+                    var attributes = [URLResourceKey: any Sendable]()
+                    try base.readOnlyOperation {try base.fstat()}.populateResourceValue(&attributes)
+                    guard attributes[.fileResourceTypeKey] as? URLFileResourceType == .regular,
+                          (attributes[.fileSizeKey] as? NSNumber)?.int64Value == size,
+                          attributes[.contentModificationDateKey] as? Date == modifiedAt,
+                          createdAt == nil || attributes[.creationDateKey] as? Date == createdAt else {
+                        throw FinderTagStreamFailure.targetChanged
+                    }
+                    let streamPath = path + ":com.apple.metadata\u{F022}_kMDItemUserTags"
+                    func openStream(_ disposition: SMB2FileHandle.CreateDisposition) throws -> SMB2FileHandle {
+                        try SMB2FileHandle(path:streamPath,desiredAccess:[.readData,.writeData,.fileReadAttributes],
+                            shareAccess:[.read],createDisposition:disposition,
+                            createOptions:[.nonDirectoryFile,.openReparsePoint],on:client)
+                    }
+                    func readStream(_ stream: SMB2FileHandle) throws -> Data {
+                        var bytes = Data()
+                        while bytes.count <= bound {
+                            let part = try stream.readOnlyOperation {
+                                try stream.pread(offset:UInt64(bytes.count),length:bound+1-bytes.count)
+                            }
+                            if part.isEmpty {return bytes}
+                            bytes.append(part)
+                        }
+                        throw FinderTagStreamFailure.streamTooLarge
+                    }
+                    let openExisting: SMB2FileHandle?
+                    do {openExisting = try openStream(.open)}
+                    catch let failure as SMB2OperationFailure where failure.origin == .response
+                        && (failure.posixCode == ENOENT || failure.posixCode == ENODATA) {
+                        openExisting = nil
+                    }
+                    defer {try? openExisting?.closeReadOnlyThrowing()}
+                    let current = try openExisting.map(readStream)
+                    guard let replacement = try transform(current) else {
+                        try openExisting?.closeReadOnlyThrowing()
+                        return current
+                    }
+                    // Never truncate: the complete replacement must fit in one write without shrinking.
+                    let maxWrite = try client.withThreadSafeContext(smb2_get_max_write_size)
+                    guard !replacement.isEmpty, replacement.count <= bound,
+                          replacement.count <= Int(maxWrite), replacement.count >= (current?.count ?? 0) else {
+                        throw FinderTagStreamFailure.unsafeReplacement
+                    }
+                    // CREATE refuses to replace a stream if another writer created it since the lookup.
+                    let stream: SMB2FileHandle
+                    if let openExisting {stream = openExisting}
+                    else {
+                        do {stream = try openStream(.create)}
+                        catch let failure as SMB2OperationFailure where failure.origin == .response {throw failure}
+                        catch {throw FinderTagStreamFailure.unconfirmed}
+                    }
+                    defer {try? stream.closeReadOnlyThrowing()}
+                    do {
+                        try stream.readOnlyOperation {
+                            guard try stream.pwrite(data:replacement,offset:0) == replacement.count else {
+                                throw FinderTagStreamFailure.unconfirmed
+                            }
+                            try stream.fsync()
+                        }
+                        guard try readStream(stream) == replacement else {throw FinderTagStreamFailure.unconfirmed}
+                        try stream.closeReadOnlyThrowing()
+                        return replacement
+                    } catch let failure as SMB2OperationFailure {
+                        throw FinderTagStreamFailure.unconfirmedAfterSMBFailure(failure)
+                    } catch {throw FinderTagStreamFailure.unconfirmed}
+                }
+            }
+        }
+    }
+
     /**
      Removes an existing file or directory at given path.
 

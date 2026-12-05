@@ -1,5 +1,126 @@
 import XCTest
+import UIKit
 final class VistaUITests:XCTestCase {
+    @MainActor private func deleteFixture(denied: Bool = false) -> XCUIApplication {
+        let app=XCUIApplication()
+        app.launchArguments=["--shortcut-ui-tests","--columns-preview","--smb-delete-fixture"]
+            + (denied ? ["--smb-delete-denied"] : [])
+        app.launch()
+        XCTAssertTrue(app.buttons["entry-測試 001.mp4"].waitForExistence(timeout:15))
+        return app
+    }
+    @MainActor private func openDelete(_ app: XCUIApplication, row: XCUIElement) {
+        row.swipeLeft()
+        let delete=app.buttons["deleteSMBFile"]
+        XCTAssertTrue(delete.waitForExistence(timeout:5),"Native swipe must reveal the action")
+        XCTAssertFalse(app.alerts.firstMatch.exists,"Full swipe must not directly invoke delete")
+        delete.tap()
+        XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout:5))
+        XCTAssertTrue(app.alerts.firstMatch.staticTexts.containing(NSPredicate(format:"label CONTAINS %@","測試 001.mp4")).firstMatch.exists)
+    }
+    @MainActor func testSMBDeleteCancelThenRepage() {
+        let app=deleteFixture(), row=app.buttons["entry-測試 001.mp4"]
+        let boundary=app.staticTexts["deleteFixturePageBoundary"]
+        XCTAssertEqual(boundary.label, "101 pending")
+        openDelete(app,row:row)
+        app.alerts.firstMatch.buttons["取消"].tap()
+        XCTAssertTrue(row.exists)
+        openDelete(app,row:row)
+        app.alerts.firstMatch.buttons["刪除"].tap()
+        XCTAssertTrue(app.buttons["entry-測試 002.mp4"].waitForExistence(timeout:10))
+        XCTAssertFalse(row.exists)
+        XCTAssertEqual(boundary.label, "101 ready")
+        app.buttons["columnOptions"].tap()
+        app.buttons["refreshDirectory"].tap()
+        XCTAssertTrue(app.buttons["entry-測試 002.mp4"].waitForExistence(timeout:10))
+        XCTAssertFalse(row.exists)
+        XCTAssertEqual(boundary.label, "101 ready")
+    }
+    @MainActor func testSMBDeleteOnlyFileRowsSwipe() {
+        let app=XCUIApplication()
+        app.launchArguments=["--shortcut-ui-tests","--columns-preview","--smb-delete-fixture","--smb-delete-folder-fixture"]
+        app.launch()
+        let folder=app.buttons["entry-測試資料夾"], file=app.buttons["entry-測試 001.mp4"]
+        XCTAssertTrue(folder.waitForExistence(timeout:15))
+        XCTAssertTrue(file.exists)
+        let name=app.staticTexts["entry-name-測試資料夾"]
+        let startX=name.frame.minX
+        let fileName=app.staticTexts["entry-name-測試 001.mp4"]
+        XCTAssertTrue(fileName.exists)
+        XCTAssertEqual(fileName.frame.minX,startX,accuracy:2)
+        folder.swipeLeft()
+        XCTAssertFalse(app.buttons["deleteSMBFile"].exists)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        XCTAssertTrue(folder.isHittable)
+        XCTAssertEqual(name.frame.minX,startX,accuracy:2)
+        openDelete(app,row:file)
+        app.alerts.firstMatch.buttons["取消"].tap()
+        XCTAssertTrue(folder.isHittable)
+        folder.tap()
+        XCTAssertTrue(app.staticTexts["prototypePath"].label.hasSuffix("/測試資料夾"))
+    }
+    @MainActor func testSMBDeletePermissionDeniedKeepsRow() {
+        let app=deleteFixture(denied:true), row=app.buttons["entry-測試 001.mp4"]
+        openDelete(app,row:row)
+        app.alerts.firstMatch.buttons["刪除"].tap()
+        let notice=app.staticTexts["prototypeNotice"]
+        XCTAssertTrue(notice.waitForExistence(timeout:5))
+        XCTAssertEqual(notice.label,"目前登入的帳號無法刪除此檔案。")
+        XCTAssertTrue(row.exists)
+    }
+    @MainActor func testSMBDeleteOptionPersistsWithoutReauthAndKeepsShortcuts() {
+        let app=XCUIApplication()
+        let base=["--shortcut-ui-tests","--source-settings-fixture","--source-shortcut-fixture","--smb-delete-settings-fixture"]
+        app.launchArguments=base+["--reset-shortcut-fixture"];app.launch()
+        let edit=app.buttons["editShortcuts"], save=app.buttons["prototypeConnect"]
+        XCTAssertTrue(edit.waitForExistence(timeout:10))
+        // Relaunch without the reset flag before writing persistent settings.
+        app.terminate();app.launchArguments=base;app.launch()
+        XCTAssertTrue(edit.waitForExistence(timeout:10))
+        XCTAssertTrue(app.buttons["shortcut-保留的捷徑"].exists)
+        edit.tap();app.buttons["sourceSettings-測試分享"].tap()
+        let toggle=app.switches["showSMBDeleteOption"]
+        XCTAssertTrue(toggle.waitForExistence(timeout:5))
+        XCTAssertEqual(toggle.value as? String,"0")
+        toggle.tap()
+        XCTAssertEqual(toggle.value as? String,"1")
+        save.tap()
+        XCTAssertTrue(save.waitForNonExistence(timeout:5),"A preference-only save must not enter the test server login path")
+        app.buttons["sourceSettings-測試分享"].tap()
+        XCTAssertTrue(toggle.waitForExistence(timeout:5))
+        XCTAssertEqual(toggle.value as? String,"1")
+        app.buttons["取消"].tap()
+        app.buttons["sourceSettings-第二個 SMB"].tap()
+        XCTAssertTrue(toggle.waitForExistence(timeout:5))
+        XCTAssertEqual(toggle.value as? String,"0")
+        app.terminate();app.launchArguments=base;app.launch()
+        XCTAssertTrue(edit.waitForExistence(timeout:10))
+        XCTAssertTrue(app.buttons["shortcut-保留的捷徑"].exists)
+        edit.tap();app.buttons["sourceSettings-測試分享"].tap()
+        XCTAssertTrue(toggle.waitForExistence(timeout:5))
+        XCTAssertEqual(toggle.value as? String,"1")
+        XCTAssertEqual(app.textFields["prototypeUsername"].value as? String,"original-user")
+        toggle.tap();save.tap()
+        XCTAssertTrue(save.waitForNonExistence(timeout:5))
+        app.buttons["sourceSettings-測試分享"].tap()
+        XCTAssertTrue(toggle.waitForExistence(timeout:5))
+        XCTAssertEqual(toggle.value as? String,"0")
+    }
+    @MainActor func testSMBDeleteOptionOffDoesNotRevealAction() {
+        let app=XCUIApplication()
+        app.launchArguments=["--shortcut-ui-tests","--columns-preview","--smb-delete-fixture","--smb-delete-fixture-off"]
+        app.launch()
+        let row=app.buttons["entry-測試 001.mp4"]
+        XCTAssertTrue(row.waitForExistence(timeout:15))
+        row.swipeLeft()
+        XCTAssertFalse(app.buttons["deleteSMBFile"].exists)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        XCTAssertTrue(row.exists)
+    }
+    @MainActor private func directoryListing(_ app: XCUIApplication) -> XCUIElement {
+        // A native List is exposed as a collection view on visionOS.
+        app.descendants(matching: .any).matching(identifier:"directoryScroll").firstMatch
+    }
     private var expectedFrameState:String {
         #if VISTA_SYSTEM_VIDEO_EXPERIMENT
         "影格已提交"
@@ -947,7 +1068,7 @@ final class VistaUITests:XCTestCase {
         app.buttons["emptyEdit"].tap();app.buttons["localDemoSource"].tap()
         XCTAssertTrue(app.buttons["entry-大量影片"].waitForExistence(timeout:10))
         app.buttons["entry-大量影片"].tap();XCTAssertTrue(app.buttons["entry-影片 0001.mp4"].waitForExistence(timeout:10));app.buttons["addShortcut"].tap();app.buttons["editShortcuts"].tap()
-        let header=app.buttons["sort-name"],scroll=app.scrollViews["directoryScroll"]
+        let header=app.buttons["sort-name"],scroll=directoryListing(app)
         XCTAssertTrue(header.waitForExistence(timeout:10))
         let y=header.frame.minY
         scroll.swipeUp();scroll.swipeUp()
@@ -986,6 +1107,61 @@ final class VistaUITests:XCTestCase {
         XCTAssertTrue(app.buttons["entry-預告片.mp4"].waitForExistence(timeout:10))
         XCTAssertTrue(app.buttons["entry-科幻"].isHittable)
     }
+    @MainActor func testFitColumnAlignmentForFileOnlyAndMixedFolders() {
+        for folders in [false,true] {
+            let app=XCUIApplication()
+            app.launchArguments=["--shortcut-ui-tests","--reset-shortcut-fixture","--columns-preview",
+                                 "--smb-delete-fixture","--window-resize-test"]
+            if folders {app.launchArguments.append("--smb-delete-folder-fixture")}
+            app.launch()
+            let file=app.buttons["entry-測試 001.mp4"],folder=app.buttons["entry-測試資料夾"]
+            XCTAssertTrue(file.waitForExistence(timeout:15))
+            XCTAssertEqual(folder.exists,folders)
+            app.buttons["testWideWindow"].tap()
+            func check(_ stage:String) {
+                let modified=app.buttons["sort-modified"],size=app.buttons["sort-size"]
+                let cell=app.staticTexts["modified-測試 001.mp4"],sizeCell=app.staticTexts["size-測試 001.mp4"]
+                XCTAssertTrue(cell.exists && sizeCell.exists && modified.exists && size.exists)
+                print("FIT_GRID",folders,stage,modified.frame.minX,cell.frame.minX,size.frame.maxX,sizeCell.frame.maxX)
+                XCTAssertEqual(modified.frame.minX,cell.frame.minX,accuracy:2,"modified \(folders) \(stage)")
+                XCTAssertEqual(size.frame.maxX-12,sizeCell.frame.maxX,accuracy:2,"size \(folders) \(stage)")
+            }
+            check("before")
+            app.buttons["columnOptions"].tap()
+            app.buttons["fitColumns"].tap()
+            check("after fit")
+            let nameGrip=app.descendants(matching:.any).matching(identifier:"resize-name").firstMatch
+            XCTAssertGreaterThanOrEqual(Int(nameGrip.value as? String ?? "") ?? 0,200)
+        }
+    }
+    @MainActor func testFitNameKeepsFileExtensionClearOfDivider() {
+        for folders in [false,true] {
+            let app=XCUIApplication()
+            app.launchArguments=["--shortcut-ui-tests","--reset-shortcut-fixture","--columns-preview",
+                                 "--smb-delete-fixture","--window-resize-test","--name-divider-fit-fixture"]
+            if folders {app.launchArguments.append("--smb-delete-folder-fixture")}
+            app.launch()
+            let name="測試 000 長檔名 Mixed-width playback sample 2026.mp4"
+            let filename=app.staticTexts["entry-name-"+name]
+            XCTAssertTrue(app.buttons["testWideWindow"].waitForExistence(timeout:15))
+            app.buttons["testWideWindow"].tap()
+            XCTAssertTrue(filename.waitForExistence(timeout:15))
+            app.buttons["columnOptions"].tap()
+            app.buttons["fitColumns"].tap()
+            let grip=app.descendants(matching:.any).matching(identifier:"resize-name").firstMatch
+            let shortName=app.staticTexts["entry-name-測試 001.mp4"]
+            XCTAssertTrue(grip.exists && shortName.exists)
+            let gap=grip.frame.midX-1-filename.frame.maxX
+            print("NAME_DIVIDER_GAP",folders,gap,"name heights",filename.frame.height,shortName.frame.height)
+            XCTAssertGreaterThanOrEqual(gap,7,"Filename text box must end before the visible divider")
+            XCTAssertEqual(filename.frame.height,shortName.frame.height,accuracy:2,"Fit should keep this filename on one line")
+            let fullWidth=(name as NSString).size(withAttributes:[.font:UIFont.preferredFont(forTextStyle:.body)]).width
+            XCTAssertGreaterThanOrEqual(filename.frame.width+2,fullWidth,"No truncation of the fitted filename")
+            XCTAssertEqual(app.buttons["sort-modified"].frame.minX,
+                           app.staticTexts["modified-"+name].frame.minX,accuracy:2)
+            app.terminate()
+        }
+    }
     @MainActor func testOptionalHeaderTitlesAndArrowsCentered() throws {
         let app=XCUIApplication();app.launchArguments=["--shortcut-ui-tests","--columns-preview","--tags-preview","--window-resize-test"];app.launch()
         XCTAssertTrue(app.buttons["testWideWindow"].waitForExistence(timeout:10));app.buttons["testWideWindow"].tap()
@@ -1015,7 +1191,7 @@ final class VistaUITests:XCTestCase {
         let header=app.buttons["sort-modified"],cell=app.staticTexts["modified-星際漫遊_SBS_180.mp4"]
         XCTAssertTrue(cell.waitForExistence(timeout:10))
         func aligned(_ stage:String) {
-            XCTAssertEqual(app.buttons["sort-name"].frame.minX,app.buttons["entry-星際漫遊_SBS_180.mp4"].frame.minX,accuracy:2,stage+" bubble left")
+            // Compare the actual column content, not the differently padded name buttons.
             // SwiftUI merges the sole title into its button when the sort arrow disappears.
             if app.staticTexts["column-title-name"].exists {
                 XCTAssertEqual(app.staticTexts["column-title-name"].frame.minX,app.staticTexts["entry-name-星際漫遊_SBS_180.mp4"].frame.minX,accuracy:2,stage+" text left")
@@ -1146,7 +1322,7 @@ final class VistaUITests:XCTestCase {
         let app=fresh(narrow:true);app.buttons["emptyEdit"].tap();app.buttons["localDemoSource"].tap()
         XCTAssertTrue(app.buttons["entry-影片"].waitForExistence(timeout:5));app.buttons["entry-影片"].tap()
         app.buttons["addShortcut"].tap();app.buttons["editShortcuts"].tap()
-        let scroll=app.scrollViews["directoryScroll"],name=app.buttons["sort-name"]
+        let scroll=directoryListing(app),name=app.buttons["sort-name"]
         XCTAssertTrue(scroll.waitForExistence(timeout:5));XCTAssertLessThanOrEqual(scroll.frame.width,441)
         let x=name.frame.minX;scroll.swipeLeft();XCTAssertEqual(name.frame.minX,x,accuracy:2)
         app.buttons["sort-modified"].tap()
@@ -1160,7 +1336,7 @@ final class VistaUITests:XCTestCase {
         XCTAssertTrue(app.buttons["entry-影片"].waitForExistence(timeout:5));app.buttons["entry-影片"].tap()
         app.buttons["addShortcut"].tap();app.buttons["editShortcuts"].tap()
         XCTAssertTrue(app.buttons["entry-電影"].waitForExistence(timeout:5))
-        let scroll=app.scrollViews["directoryScroll"]
+        let scroll=directoryListing(app)
         XCTAssertLessThan(app.buttons["entry-電影"].frame.minY-app.buttons["sort-name"].frame.maxY,80)
         app.buttons["columnOptions"].tap();app.buttons["toggleModified"].tap()
         app.buttons["columnOptions"].tap();app.buttons["toggleSize"].tap()
@@ -1181,7 +1357,7 @@ final class VistaUITests:XCTestCase {
     @MainActor func testAllColumnsCompactLayoutAndSorting() throws {
         let app=XCUIApplication();app.launchArguments=["--shortcut-ui-tests","--columns-preview","--window-resize-test","--muted-blue-preview"];app.launch()
         XCTAssertTrue(app.buttons["testWideWindow"].waitForExistence(timeout:10));app.buttons["testWideWindow"].tap()
-        let scroll=app.scrollViews["directoryScroll"]
+        let scroll=directoryListing(app)
         XCTAssertTrue(app.buttons["entry-星際漫遊_SBS_180.mp4"].waitForExistence(timeout:10))
         XCTAssertTrue(app.buttons["sort-size"].isHittable)
         app.buttons["sort-created"].tap();app.buttons["sort-created"].tap()
@@ -1227,7 +1403,7 @@ final class VistaUITests:XCTestCase {
     @MainActor func testVerticalOnlyAndRealWindowResizePreservesColumnWidth() throws {
         let app=XCUIApplication();app.launchArguments=["--shortcut-ui-tests","--columns-preview","--window-resize-test","--muted-blue-preview"];app.launch()
         XCTAssertTrue(app.buttons["testNarrowWindow"].waitForExistence(timeout:10));app.buttons["testNarrowWindow"].tap()
-        let scroll=app.scrollViews["directoryScroll"],name=app.buttons["sort-name"]
+        let scroll=directoryListing(app),name=app.buttons["sort-name"]
         let narrowWidth=scroll.frame.width,startX=name.frame.minX
         scroll.swipeLeft();XCTAssertEqual(name.frame.minX,startX,accuracy:2)
         let handle=app.descendants(matching:.any).matching(identifier:"resize-name").firstMatch
@@ -1251,7 +1427,7 @@ final class VistaUITests:XCTestCase {
         let app=fresh();app.buttons["emptyEdit"].tap();app.buttons["localDemoSource"].tap()
         XCTAssertTrue(app.buttons["entry-大量影片"].waitForExistence(timeout:5));app.buttons["entry-大量影片"].tap()
         XCTAssertTrue(app.buttons["entry-影片 0001.mp4"].waitForExistence(timeout:10));app.buttons["addShortcut"].tap();app.buttons["editShortcuts"].tap()
-        let first=app.buttons["entry-影片 0001.mp4"],scroll=app.scrollViews["directoryScroll"]
+        let first=app.buttons["entry-影片 0001.mp4"],scroll=directoryListing(app)
         XCTAssertTrue(first.waitForExistence(timeout:10));let oldY=first.frame.minY
         scroll.swipeUp()
         XCTAssertTrue(!first.isHittable || first.frame.minY < oldY-20)
@@ -1558,12 +1734,200 @@ final class VistaUITests:XCTestCase {
         app.buttons["sort-tags"].tap()
         XCTAssertTrue(app.buttons["partialTagSort"].waitForExistence(timeout:10));app.buttons["partialTagSort"].tap()
         XCTAssertLessThan(app.buttons["entry-A-藍色.mp4"].frame.minY,app.buttons["entry-C-紅色.mp4"].frame.minY)
-        app.scrollViews["directoryScroll"].swipeUp()
+        directoryListing(app).swipeUp()
         XCTAssertTrue(app.staticTexts["無權限"].exists || app.descendants(matching:.any).matching(identifier:"tags-H-無權限.mp4").firstMatch.exists)
         app.buttons["columnOptions"].tap();app.buttons["toggleTags"].tap()
         XCTAssertFalse(app.buttons["sort-tags"].exists)
         app.buttons["columnOptions"].tap();app.buttons["toggleTags"].tap()
         XCTAssertEqual(app.buttons["sort-tags"].value as? String,"降冪")
+    }
+    @MainActor private func finderTagWritePreview(denied:Bool=false,extraFlags:[String]=[]) -> XCUIApplication {
+        let app=XCUIApplication()
+        app.launchArguments=["--shortcut-ui-tests","--reset-shortcut-fixture","--columns-preview","--tags-preview","--finder-tag-write-fixture","--flat-preview-test","-AppleLanguages","(zh-Hant)"]
+        if denied {app.launchArguments.append("--finder-tag-write-denied")}
+        app.launchArguments += extraFlags
+        app.launch()
+        let tag=app.descendants(matching:.any).matching(identifier:"tags-E-無標籤.mp4").firstMatch
+        XCTAssertTrue(tag.waitForExistence(timeout:10))
+        let ready=NSPredicate(format:"label == %@","無標籤")
+        expectation(for:ready,evaluatedWith:tag);waitForExpectations(timeout:15)
+        return app
+    }
+    @MainActor func testFileAndTagColumnHaveSeparateTargets() {
+        let app=finderTagWritePreview()
+        let file=app.buttons["entry-E-無標籤.mp4"]
+        let tag=app.descendants(matching:.any).matching(identifier:"tags-E-無標籤.mp4").firstMatch
+        XCTAssertTrue(file.isHittable)
+        XCTAssertGreaterThan(tag.frame.width,60)
+        XCTAssertGreaterThanOrEqual(file.frame.maxX,tag.frame.maxX,"The file highlight canvas should include the tag column")
+        tag.tap()
+        XCTAssertFalse(app.buttons["playVideo"].exists,"The tag cell must be excluded from the file button hit region")
+        tag.press(forDuration:1.2)
+        XCTAssertTrue(app.buttons["revealFinderTagAddition"].waitForExistence(timeout:5))
+        XCTAssertFalse(app.buttons["playVideo"].exists,"Long-pressing the tag cell must not open the file")
+        XCTAssertFalse(app.buttons["deleteSMBFile"].exists)
+    }
+    @MainActor func testTagColumnTrailingDividerSitsInsideCellBounds() {
+        let app=finderTagWritePreview()
+        let tag=app.descendants(matching:.any).matching(identifier:"tags-E-無標籤.mp4").firstMatch
+        let grip=app.descendants(matching:.any).matching(identifier:"resize-tags").firstMatch
+        XCTAssertTrue(grip.waitForExistence(timeout:5))
+        // The visible column line is at the grip center, not its trailing edge.
+        XCTAssertEqual(tag.frame.maxX-grip.frame.midX,30,accuracy:2)
+        XCTAssertGreaterThan(tag.frame.width,60)
+    }
+    @MainActor func testFinderTagRetriesGenericFailureWithoutReloadingList() {
+        let app=finderTagWritePreview(extraFlags:["--finder-tag-write-fail-once"])
+        let tag=app.descendants(matching:.any).matching(identifier:"tags-E-無標籤.mp4").firstMatch
+        XCTAssertTrue(app.buttons["entry-E-無標籤.mp4"].exists)
+        tag.press(forDuration:1.2)
+        let reveal=app.buttons["revealFinderTagAddition"]
+        XCTAssertTrue(reveal.waitForExistence(timeout:5))
+        reveal.tap()
+        let choice=app.buttons["applyFinderTag-Orange"]
+        XCTAssertTrue(choice.waitForExistence(timeout:5))
+        choice.tap()
+        XCTAssertTrue(app.staticTexts["Orange"].waitForExistence(timeout:5))
+        XCTAssertTrue(reveal.exists,"Keep the same popover open")
+        XCTAssertFalse(app.staticTexts["伺服器未接受標籤變更，請重新整理後再試。"].exists)
+    }
+    @MainActor func testFinderTagDoesNotRetryUnconfirmedWrite() {
+        let app=finderTagWritePreview(extraFlags:["--finder-tag-write-unconfirmed-first"])
+        let tag=app.descendants(matching:.any).matching(identifier:"tags-E-無標籤.mp4").firstMatch
+        tag.press(forDuration:1.2)
+        let reveal=app.buttons["revealFinderTagAddition"]
+        XCTAssertTrue(reveal.waitForExistence(timeout:5))
+        reveal.tap()
+        let choice=app.buttons["applyFinderTag-Orange"]
+        XCTAssertTrue(choice.waitForExistence(timeout:5))
+        choice.tap()
+        XCTAssertTrue(app.staticTexts["無法確認標籤是否已寫入。請先重新整理。"].waitForExistence(timeout:5))
+        XCTAssertTrue(choice.exists,"Never repeat an edit with unknown outcome")
+    }
+    @MainActor func testFinderTagMenuClosesWithoutUndoingAppliedTag() {
+        let app=finderTagWritePreview()
+        let tag=app.descendants(matching:.any).matching(identifier:"tags-E-無標籤.mp4").firstMatch
+        tag.press(forDuration:1.2)
+        let close=app.buttons["closeFinderTagMenu"]
+        let orange=app.buttons["applyFinderTag-Orange"]
+        XCTAssertTrue(close.waitForExistence(timeout:5))
+        XCTAssertEqual(close.label,"關閉")
+        XCTAssertTrue(orange.waitForExistence(timeout:5))
+        orange.tap()
+        let addedOrange=app.buttons["removeFinderTag-Orange"]
+        XCTAssertTrue(addedOrange.waitForExistence(timeout:5))
+        let yellow=app.buttons["applyFinderTag-Yellow"]
+        XCTAssertTrue(yellow.waitForExistence(timeout:5))
+        yellow.tap()
+        let addedYellow=app.buttons["removeFinderTag-Yellow"]
+        XCTAssertTrue(addedYellow.waitForExistence(timeout:5))
+        XCTAssertEqual(addedOrange.frame.midY,addedYellow.frame.midY,accuracy:3,"Applied tags share the same row")
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout:5))
+        tag.press(forDuration:1.2)
+        XCTAssertTrue(app.buttons["removeFinderTag-Orange"].waitForExistence(timeout:5))
+        XCTAssertFalse(orange.exists)
+    }
+    @MainActor func testFinderTagMenuWrapsAndKeepsRemoveTarget() {
+        let app=finderTagWritePreview()
+        let tag=app.descendants(matching:.any).matching(identifier:"tags-E-無標籤.mp4").firstMatch
+        tag.press(forDuration:1.2)
+        let scroll=app.scrollViews["finderTagMenuScroll"]
+        let remove=app.buttons["forgetFinderTag-Orange"]
+        XCTAssertTrue(remove.waitForExistence(timeout:5))
+        XCTAssertTrue(scroll.exists)
+        XCTAssertEqual(scroll.frame.width,460,accuracy:3)
+        let choices=["Orange","Yellow","旅行","旅遊","Office","👩🏽‍💻工作"]
+        let frames=choices.map {app.buttons["applyFinderTag-"+$0].frame}
+        XCTAssertTrue(frames.allSatisfy {!$0.isEmpty})
+        let firstY=frames.map(\.midY).min()!
+        XCTAssertGreaterThan(frames.filter {abs($0.midY-firstY)<3}.count,1,"Place multiple chips in the first row")
+        XCTAssertTrue(frames.contains {$0.midY>firstY+20},"Wrap overflowing chips onto another row")
+        XCTAssertTrue(frames.allSatisfy {$0.minX>=scroll.frame.minX+12 && $0.maxX<=scroll.frame.maxX-12})
+        let close=app.buttons["closeFinderTagMenu"]
+        XCTAssertGreaterThanOrEqual(scroll.frame.maxX-close.frame.maxX,15)
+        XCTAssertGreaterThanOrEqual(remove.frame.width,43)
+        XCTAssertGreaterThanOrEqual(remove.frame.height,43)
+        remove.tap()
+        XCTAssertTrue(remove.waitForNonExistence(timeout:5))
+    }
+    @MainActor func testFinderTagWritesExistingThenNewFromSamePopover() {
+        let app=finderTagWritePreview()
+        let tag=app.descendants(matching:.any).matching(identifier:"tags-E-無標籤.mp4").firstMatch
+        let reveal=app.buttons["revealFinderTagAddition"], orange=app.buttons["applyFinderTag-Orange"]
+        tag.press(forDuration:1.2)
+        XCTAssertTrue(reveal.waitForExistence(timeout:5))
+        reveal.tap()
+        XCTAssertTrue(orange.waitForExistence(timeout:5))
+        let count=app.staticTexts["existingFinderTagCount"]
+        XCTAssertTrue(count.exists)
+        XCTAssertEqual(count.label,"可加入（6）")
+        XCTAssertEqual(reveal.label,"新標籤")
+        XCTAssertFalse(app.staticTexts["appliedFinderTagHeading"].exists)
+        XCTAssertTrue(app.buttons["applyFinderTag-旅行"].exists, "A known name must not disappear because its colors differ")
+        XCTAssertTrue(app.buttons["applyFinderTag-旅遊"].exists, "A tag from a lower row is still a candidate")
+        orange.tap()
+        XCTAssertTrue(app.staticTexts["Orange"].waitForExistence(timeout:5))
+        XCTAssertEqual(app.staticTexts["appliedFinderTagHeading"].label,"已加入")
+        XCTAssertTrue(reveal.exists)
+        XCTAssertFalse(orange.exists)
+        reveal.tap()
+        XCTAssertEqual(app.buttons["saveNewFinderTag"].label,"加入")
+        let field=app.textFields["newFinderTag"]
+        XCTAssertTrue(field.waitForExistence(timeout:5))
+        field.tap();field.typeText("To Watch")
+        app.buttons["saveNewFinderTag"].tap()
+        XCTAssertTrue(app.staticTexts["To Watch"].waitForExistence(timeout:5))
+        XCTAssertTrue(app.staticTexts["Orange"].exists)
+        XCTAssertFalse(field.exists)
+        let name=app.staticTexts["To Watch"], remove=app.buttons["removeFinderTag-To Watch"]
+        XCTAssertGreaterThan(remove.frame.midX,name.frame.midX)
+        name.tap()
+        XCTAssertTrue(name.exists,"Tapping the tag name itself must not remove it")
+        remove.tap()
+        XCTAssertTrue(name.waitForNonExistence(timeout:5))
+        XCTAssertTrue(app.staticTexts["Orange"].exists)
+        app.buttons["removeFinderTag-Orange"].tap()
+        XCTAssertTrue(app.staticTexts["Orange"].waitForNonExistence(timeout:5))
+        XCTAssertTrue(reveal.exists)
+    }
+    @MainActor func testForgettingTagCandidateLeavesFileTagsAndSurvivesRelaunch() {
+        let app=finderTagWritePreview()
+        let empty=app.descendants(matching:.any).matching(identifier:"tags-E-無標籤.mp4").firstMatch
+        let onFile=app.descendants(matching:.any).matching(identifier:"tags-B-紅綠藍.mp4").firstMatch
+        let candidate=app.buttons["applyFinderTag-Orange"], forget=app.buttons["forgetFinderTag-Orange"]
+        empty.press(forDuration:1.2)
+        XCTAssertTrue(candidate.waitForExistence(timeout:5))
+        XCTAssertGreaterThan(forget.frame.midX,candidate.frame.midX)
+        forget.tap()
+        XCTAssertTrue(candidate.waitForNonExistence(timeout:5))
+
+        app.terminate()
+        app.launchArguments.removeAll {$0 == "--reset-shortcut-fixture"}
+        app.launch()
+        XCTAssertTrue(empty.waitForExistence(timeout:10))
+        let ready=NSPredicate(format:"label == %@","無標籤")
+        expectation(for:ready,evaluatedWith:empty);waitForExpectations(timeout:15)
+        let original=NSPredicate(format:"label CONTAINS %@","Orange")
+        expectation(for:original,evaluatedWith:onFile);waitForExpectations(timeout:10)
+        empty.press(forDuration:1.2)
+        XCTAssertTrue(app.buttons["revealFinderTagAddition"].waitForExistence(timeout:5))
+        XCTAssertFalse(candidate.exists,"A new scan of files that still have the tag must not restore the forgotten choice")
+    }
+    @MainActor func testFinderTagWriteDenialKeepsOldTagsAndShowsReason() {
+        let app=finderTagWritePreview(denied:true)
+        let tag=app.descendants(matching:.any).matching(identifier:"tags-B-紅綠藍.mp4").firstMatch
+        let reveal=app.buttons["revealFinderTagAddition"]
+        tag.press(forDuration:1.2)
+        XCTAssertTrue(reveal.waitForExistence(timeout:5))
+        reveal.tap()
+        let option=app.buttons["applyFinderTag-Office"]
+        XCTAssertTrue(option.waitForExistence(timeout:5));option.tap()
+        let error=app.staticTexts["finderTagWriteError"]
+        XCTAssertTrue(error.waitForExistence(timeout:5))
+        XCTAssertEqual(error.label,"目前帳號無法寫入標籤。")
+        XCTAssertTrue(app.staticTexts["Orange"].exists)
+        XCTAssertFalse(app.staticTexts["Office"].exists)
     }
     @MainActor func testTagInitialsNarrowColumnAndFullNameMenu() throws {
         let app=XCUIApplication();app.launchArguments=["--shortcut-ui-tests","--columns-preview","--tags-preview","--narrow-tags"];app.launch()
@@ -1628,7 +1992,7 @@ final class VistaUITests:XCTestCase {
         app.buttons["columnOptions"].tap();app.buttons["toggleTags"].tap()
         XCTAssertTrue(app.staticTexts["tagSortStatus"].waitForExistence(timeout:5))
         app.buttons["columnOptions"].tap();app.buttons["toggleTags"].tap()
-        app.scrollViews["directoryScroll"].swipeUp()
+        directoryListing(app).swipeUp()
         app.buttons["editShortcuts"].tap();app.buttons["localDemoSource"].tap()
         XCTAssertTrue(app.buttons["entry-空資料夾"].waitForExistence(timeout:5));app.buttons["entry-空資料夾"].tap()
         XCTAssertTrue(app.staticTexts["emptyDirectoryLabel"].waitForExistence(timeout:5))

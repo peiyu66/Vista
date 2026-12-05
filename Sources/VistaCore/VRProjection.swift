@@ -86,9 +86,11 @@ public struct VRFormat: Codable, Equatable, Sendable {
     public init(_ settings: VRSettings) {
         projection = settings.projection; layout = settings.layout
     }
-    public var settings: VRSettings {
-        var value = VRSettings()
-        value.projection = projection; value.layout = layout
+    public var settings: VRSettings { applying(to:VRSettings()) }
+    /// Format identification never changes the current viewing angles.
+    public func applying(to settings:VRSettings)->VRSettings {
+        var value=settings
+        value.projection=projection;value.layout=layout
         return value
     }
 }

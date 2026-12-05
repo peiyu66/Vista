@@ -6,6 +6,7 @@ public enum LifecycleEvent:String,Codable,Sendable {
     case playbackReadPhase
     case mp4Seek
     case shortcutInput
+    case finderTagEdit
     case processStart,applicationNotification,scenePhase,viewAppear,viewDisappear
     case browseIntent,cancelRequested,requestStart,resultApplied,resultDiscarded,requestError
     case taskCreated,taskEntered,taskExited,providerWillCall,providerEntered,providerExited
@@ -23,6 +24,7 @@ public enum LifecycleField:String,Codable,Sendable {
     case capture,inputKind,row,firstSequence,lastSequence,firstMS,lastMS,sampleCount,firstOffset,offset,ordinal,inputX,inputY,contentHeight,about,removing,playback,rowX,rowY,rowWidth,rowHeight,viewportWidth,viewportHeight,firstX,firstY
     case scope,phase,previousPhase,notification,navigation,request,parentRequest,session,operation,outcome
     case errorDomain,errorCode,errorOrigin,timeout,durationMS,sampledStart,sourceKind,generation,active,cancelled
+    case smbStatus
     case trace,epoch,cause,detail,playing,paused,preparing,frameAvailable,requiresFlush,rendererFailed,acceptsSamples,pending,worker,ticket
     case entryCount,pageEntryCount,listingRevision
     case poseQueries,poseMissing,poseUntracked,poseInvalid,poseState

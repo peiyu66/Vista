@@ -30,7 +30,148 @@ import VistaCore
     @ObservationIgnored private var flowSpans:[PlaybackFlowStage:PlaybackFlowToken]=[:]
     @ObservationIgnored private var observedFailed:Bool?
     @ObservationIgnored private var observedAcceptsSamples:Bool?
-    init() {boundary=PlaybackBoundaryTrace(scope:3)}
+    #if os(visionOS)
+    // Only explicit cross-file next calls this. Scene/pause/seek never initiate it.
+    @ObservationIgnored var displayRetirementMode=DisplayRetirementMode.selected
+    @ObservationIgnored private let displayRetirementFlushes=DisplayRetirementFlushLedger()
+    @ObservationIgnored private var displayRetirementIncarnation:Int64=0
+    @ObservationIgnored private var displayRetirementJob:DisplayRetirementJob?
+    @ObservationIgnored private var displayRetirementSealed=false
+    @ObservationIgnored private var displayRetirementPending:(DecodedVideoFrame,VRSettings)?
+    @ObservationIgnored private var displayRetirementSession:UUID?
+    @ObservationIgnored private var displayExitID:UUID?
+
+    @available(macOS 26.0,visionOS 26.0,*)
+    func captureDisplayRetirement(request:Int64,timeout:Duration = .seconds(5))->DisplayRetirementJob {
+        if let existing=displayRetirementJob,existing.incarnation==displayRetirementIncarnation {return existing}
+        let job=DisplayRetirementJob(request:request,component:1,incarnation:displayRetirementIncarnation,
+                                    mode:displayRetirementMode,timeout:timeout)
+        guard displayRetirementMode.cleansRenderer else {
+            job.resolve(.unavailable);return job
+        }
+        #if VISTA_VLC_CANDIDATE
+        // Do not change an automatic recovery's existing preserve/remove decision.
+        // A navigation colliding with that operation is an explicit invalid trial.
+        guard !draining else{job.resolve(.unavailable);return job}
+        drainSerial &+= 1
+        #endif
+        displayRetirementJob=job;displayRetirementSealed=true
+        let jobID=job.id
+        job.onDeadline = { [weak self] in
+            guard let self,self.displayRetirementJob?.id==jobID else{return}
+            self.displayRetirementPending=nil
+            self.error=VistaL10n.text("無法完成播放清理，請停止返回檔案列表。")
+        }
+        displayRetirementPending=nil
+        let original=video,incarnation=displayRetirementIncarnation,existing=worker
+        var targets:[AVSampleBufferVideoRenderer]=[video]
+        if let heldPresentation{targets.append(heldPresentation.renderer)}
+        if let actual=(entity.model?.materials.first as? VideoMaterial)?.videoRenderer{targets.append(actual)}
+        if let shared=sharedVideoMaterial?.videoRenderer{targets.append(shared)}
+        if let staged=(stagedModel?.materials.first as? VideoMaterial)?.videoRenderer{targets.append(staged)}
+        var ids=Set<ObjectIdentifier>()
+        targets=targets.filter{ids.insert(ObjectIdentifier($0)).inserted}
+        // Seal synchronously before any suspension. The old worker retains its exact
+        // renderer until joined; no new incarnation can enqueue into it meanwhile.
+        generation += 1;pending=nil;retained=nil;needsFlush=false;recoveryFlushPending=false
+        isStopped=true;ready=false;recovery.stop();samples.reset()
+        probeTask?.cancel();probeTask=nil;statusTask?.cancel();statusTask=nil
+        worker?.cancel()
+        entity.isEnabled=false;entity.model=nil;sharedVideoMaterial=nil;stagedModel=nil
+        heldPresentation=nil;configuredSettings=nil;blockedHoldInput=nil;blockedHoldFlow=nil
+        job.run { [weak self] in
+            await existing?.value
+            guard let self,self.displayRetirementJob === job,
+                  self.displayRetirementIncarnation==incarnation,self.video === original else{return .superseded}
+            for target in targets {
+                guard !job.expired else{return .timedOut}
+                if self.displayRetirementFlushes.removed(target) {
+                    continue
+                }
+                let tracked=self.displayRetirementFlushes.begin(target,remove:true)
+                #if DEBUG
+                if let testIO=self.testIO {await testIO.flush(true)}
+                else {await target.flush(removingDisplayedImage:true)}
+                #else
+                await target.flush(removingDisplayedImage:true)
+                #endif
+                self.displayRetirementFlushes.end(tracked)
+            }
+            guard self.displayRetirementJob === job,self.video === original,
+                  self.displayRetirementIncarnation==incarnation else{return .superseded}
+            guard !job.expired else{return .timedOut}
+            self.context.clearCaches();self.current=nil;self.samples.reset()
+            self.video=AVSampleBufferVideoRenderer();self.maxEnqueuedByteCount=0;self.resetHoldByteEstimates()
+            #if DEBUG
+            self.testRendererReplacementCount += 1
+            #endif
+            // Publish the bounded boundary before admitting a queued new owner.
+            // A delayed deadline task must not permit enqueue and then report timeout.
+            if job.result==nil {job.resolve(.completed)}
+            guard job.result == .completed || (job.result == .superseded && !job.expired) else{return .timedOut}
+            self.displayRetirementSealed=false
+            let deferred=self.displayRetirementPending;self.displayRetirementPending=nil
+            if let deferred {self.submit(deferred.0,settings:deferred.1)}
+            return .completed
+        }
+        return job
+    }
+
+    func resetDisplayExitState(){displayExitID=nil}
+
+    /// The last display owner gets the same exact-renderer removal as Next, but
+    /// without holding up dismissal. Request zero is reserved here for scene exit.
+    func retireDisplayOnExit(timeout:Duration = .seconds(5)) {
+        guard displayExitID==nil else{return}
+        let exitID=UUID()
+        displayExitID=exitID
+        displayRetirementPending=nil
+        #if VISTA_VLC_CANDIDATE
+        if draining {
+            // A recovery already owns a flush. Do not overlap it with an exit
+            // flush. Stop old submissions and let that operation yield first.
+            stop()
+            let waitLimit=ContinuousClock.now.advanced(by:.milliseconds(450))
+            Task { @MainActor [self] in
+                while draining && displayExitID==exitID && ContinuousClock.now < waitLimit {
+                    try? await Task.sleep(for:.milliseconds(15))
+                }
+                guard displayExitID==exitID else{return}
+                if draining {
+                    // Even when Apple has not returned, remove the local scene roots.
+                    // Mark it unavailable rather than claiming a completed flush.
+                    entity.model=nil;sharedVideoMaterial=nil;stagedModel=nil
+                    displayRetirementPending=nil
+                    return
+                }
+                beginExitRetirement(timeout:timeout)
+            }
+            return
+        }
+        #endif
+        beginExitRetirement(timeout:timeout)
+    }
+    private func beginExitRetirement(timeout:Duration) {
+        if #available(macOS 26.0,visionOS 26.0,*) {
+            let job=captureDisplayRetirement(request:0,timeout:timeout)
+            // Keep the exiting presenter alive until the bounded result. A view's
+            // State can be released immediately after immersive dismissal.
+            if job.result == .unavailable {stop()}
+            Task { @MainActor [self] in
+                _=await job.wait()
+                withExtendedLifetime(self) {}
+            }
+        } else {stop()}
+    }
+    private func retirementTrackedFlush(_ target:AVSampleBufferVideoRenderer,remove:Bool) async {
+        let tracked=displayRetirementMode.cleansRenderer ? displayRetirementFlushes.begin(target,remove:remove):nil
+        defer {if let tracked{displayRetirementFlushes.end(tracked)}}
+        await target.flush(removingDisplayedImage:remove)
+    }
+    #endif
+    init() {
+        boundary=PlaybackBoundaryTrace(scope:3)
+    }
     #if DEBUG
     init(diagnostics:LifecycleDiagnostics) {boundary=PlaybackBoundaryTrace(scope:3,diagnostics:diagnostics)}
     #endif
@@ -124,17 +265,24 @@ import VistaCore
         return true
     }
     private func flush(removingDisplayedImage:Bool) async {
+    #if os(visionOS)
+        let tracked=displayRetirementMode.cleansRenderer ? displayRetirementFlushes.begin(video,remove:removingDisplayedImage):nil
+        defer {if let tracked{displayRetirementFlushes.end(tracked)}}
+    #endif
+
         #if DEBUG
         if let testIO {await testIO.flush(removingDisplayedImage);return}
         #endif
         await video.flush(removingDisplayedImage:removingDisplayedImage)
     }
     private func flushImmediately() {
+
         #if DEBUG
         if let testIO {testIO.flushImmediately();return}
         #endif
         video.flush()
     }
+
     private func enqueue(_ sample:CMSampleBuffer) {
         sampleEvidenceGeneration=generation;sampleEvidenceFlow=flowCurrent.id
         sampleEvidencePTS=Self.scalarMicroseconds(CMTimeGetSeconds(sample.presentationTimeStamp))
@@ -153,9 +301,18 @@ import VistaCore
         trace(.enqueueEntered,ticket:ticket,context:context)
         defer{trace(.enqueueReturned,ticket:ticket,context:context)}
         #if DEBUG
-        if let testIO {testIO.enqueue(sample);return}
+        if let testIO {
+            testIO.enqueue(sample);
+    #if os(visionOS)
+            if displayRetirementMode.cleansRenderer{displayRetirementFlushes.enqueue(video)}
+    #endif
+            return
+        }
         #endif
         video.enqueue(sample)
+    #if os(visionOS)
+        if displayRetirementMode.cleansRenderer{displayRetirementFlushes.enqueue(video)}
+    #endif
     }
     let context=CIContext()
     var ready=false
@@ -266,6 +423,7 @@ import VistaCore
     private func recordHoldByteEstimate(_ pixel:CVPixelBuffer) {
         let value=Self.holdByteEstimate(pixel)
         lastByteEstimate=value
+
         if value.bytes>maxEnqueuedByteCount {
             maxByteEstimate=value;maxByteFlow=lastOwnedFlow
             maxEnqueuedByteCount=value.bytes
@@ -370,6 +528,7 @@ import VistaCore
 
     func setSceneActive(_ active:Bool) {
         guard recovery.setSceneActive(active) else{return}
+
         if !active {blockedHoldInput=nil;blockedHoldFlow=nil}
         releaseHeldPresentation(reason:3,hide:true)
         boundary.begin(reason:3,generation:generation)
@@ -435,12 +594,16 @@ import VistaCore
         trace(.failure,fields:fields,once:false)
     }
     func stop() {
+    #if os(visionOS)
+        displayRetirementPending=nil
+    #endif
         blockedHoldInput=nil;blockedHoldFlow=nil
         let wasHolding=heldPresentation != nil
         releaseHeldPresentation(reason:2,hide:true)
         // A held drain is logically stopped for submission, but still owns a
         // displayed source until its pending worker/flush has completed.
         guard !isStopped || wasHolding else{return}
+
         boundary.begin(reason:6,generation:generation)
         let stoppedSession=recovery.session.map {Double(PlaybackBoundaryIdentity.session($0))} ?? 0
         trace(.stopEntered,fields:[.worker:worker == nil ? 0:1,.session:stoppedSession],once:false)
@@ -496,19 +659,25 @@ import VistaCore
                 // Another auto drain may own this same held renderer. Only a
                 // true release/stop is allowed to remove its displayed image.
                 if heldPresentation?.renderer !== drainingRenderer {
-                    await drainingRenderer.flush(removingDisplayedImage:true)
+                    #if os(visionOS)
+                    await retirementTrackedFlush(drainingRenderer,remove:true)
+                    #endif
                 }
                 return
             }
             // This completion drops every pending sample. Only the one current
             // displayed image is deliberately retained; no new work targets it.
             let isHeld=heldPresentation?.renderer === drainingRenderer
-            await drainingRenderer.flush(removingDisplayedImage:!isHeld)
+            #if os(visionOS)
+                    await retirementTrackedFlush(drainingRenderer,remove:!isHeld)
+                    #endif
             guard serial==drainSerial,ticket==generation,recovery.sceneActive,heldPresentation != nil else{
                 // Another auto drain may own this same held renderer. Only a
                 // true release/stop is allowed to remove its displayed image.
                 if heldPresentation?.renderer !== drainingRenderer {
-                    await drainingRenderer.flush(removingDisplayedImage:true)
+                    #if os(visionOS)
+                    await retirementTrackedFlush(drainingRenderer,remove:true)
+                    #endif
                 }
                 return
             }
@@ -539,6 +708,16 @@ import VistaCore
     #endif
     @available(macOS 26.0,visionOS 26.0,*)
     func submit(_ frame:DecodedVideoFrame,settings:VRSettings) {
+    #if os(visionOS)
+        if displayExitID != nil {return}
+        if displayRetirementSealed {
+            if let job=displayRetirementJob,job.expired {
+                displayRetirementPending=nil
+                error=VistaL10n.text("無法完成播放清理，請停止返回檔案列表。")
+            } else if frame.session != displayRetirementSession {displayRetirementPending=(frame,settings)}
+            return
+        }
+    #endif
         let previousFlow=flowCurrent;flowCurrent=frame.flow
         let flowSubmit=PlaybackFlowTrace.begin(.presentSubmit,parent:frame.flow,a:Int64(generation));defer{PlaybackFlowTrace.end(flowSubmit,.presentSubmit);flowCurrent=previousFlow}
         #if VISTA_VLC_CANDIDATE
@@ -560,8 +739,15 @@ import VistaCore
             trace(.discarded,fields:[.detail:21]);return
         }
         if let held=heldPresentation,let heldSettings=held.settings,!sameVideoFormat(heldSettings,settings) {releaseHeldPresentation(reason:5,hide:true)}
+    #if os(visionOS)
+        let auditNewOwner=isStopped || recovery.session != frame.session
+        if displayRetirementMode.cleansRenderer,auditNewOwner {
+            displayRetirementIncarnation+=1;displayRetirementJob=nil
+        }
+    #endif
         isStopped=false
         recovery.selectSession(frame.session)
+
         let previousFrame=retained?.0
         retained=(frame,settings)
         guard recovery.sceneActive else {
@@ -697,6 +883,7 @@ import VistaCore
                         }
                     }
                     #endif
+
                     #if DEBUG
                     if ProcessInfo.processInfo.arguments.contains("--system-renderer-raw") {
                         let rawFormat=try CMVideoFormatDescription(imageBuffer:next.0.pixel)

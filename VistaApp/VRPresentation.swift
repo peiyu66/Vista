@@ -524,6 +524,20 @@ struct VRImmersiveView: View {
             playbackBoundaries.observeFrame(presentation.player)
             #if VISTA_VLC_CANDIDATE
             if let player=presentation.player {
+                let retiringPresenter=systemRenderer
+                player.displayRetirementCapture = { [weak player,weak retiringPresenter] request in
+                    if #available(visionOS 26.0,*),let player,let retiringPresenter,presentation.player === player {
+                        if let frame=player.pixelFrame,!SystemVideoSamples.supports(frame,settings:presentation.videoSettings) {
+                            let job=DisplayRetirementJob(request:request,component:1,incarnation:0,
+                                mode:DisplayRetirementMode.selected)
+                            job.resolve(.completed);return job
+                        }
+                        return retiringPresenter.captureDisplayRetirement(request:request)
+                    }
+                    let job=DisplayRetirementJob(request:request,component:1,incarnation:0,
+                        mode:DisplayRetirementMode.selected)
+                    job.resolve((presentation.player === player) ? .completed:.superseded);return job
+                }
                 let ownerGeneration=player.playbackGeneration
                 player.vlcPresentationDrain = { [weak player] preserve in
                     guard let player,presentation.player === player,
@@ -642,6 +656,7 @@ struct VRImmersiveView: View {
             }
         }
         .onAppear{
+            systemRenderer.resetDisplayExitState()
             presentation.player?.setPlaybackSceneActive(scenePhase == .active)
             playbackBoundaries.begin(1)
             playbackBoundaries.record(.sceneEntered,player:presentation.player,fields:[.outcome:scenePhase.diagnosticValue,.active:scenePhase == .active ? 1:0])
@@ -662,7 +677,9 @@ struct VRImmersiveView: View {
             controlVisual.poseTask?.cancel();controlVisual.poseTask=nil
             controlVisual.dragPointer=nil;draggingControls=false
             presentation.player?.setPlaybackSceneActive(false)
-            renderer.stop();systemRenderer.stop(); presentation.finishSession()
+            renderer.stop()
+            systemRenderer.retireDisplayOnExit()
+            presentation.finishSession()
         }
     }
     private var submittedAccessibilityValue:String {

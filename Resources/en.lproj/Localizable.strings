@@ -449,3 +449,40 @@
 "ISO BMFF（MP4 家族）" = "ISO BMFF (MP4 family)";
 "EBML（仍需辨識容器）" = "EBML (container not yet identified)";
 "尚未辨識" = "Unidentified";
+
+"從伺服器刪除檔案？" = "Delete file from server?";
+"「%@」將從伺服器刪除，可能無法復原。" = "“%@” will be deleted from the server and might not be recoverable.";
+"檔案已變更或無法核對，未刪除。請重新整理後再試。" = "The file changed or could not be verified. It was not deleted. Refresh and try again.";
+"目前登入的帳號無法刪除此檔案。" = "The signed-in account cannot delete this file.";
+"伺服器拒絕刪除，檔案可能正在使用。" = "The server refused to delete the file. It may be in use.";
+"無法確認刪除結果，已重新查詢資料夾。" = "Deletion could not be confirmed. Vista reloaded the folder.";
+"刪除" = "Delete";
+"顯示刪除選項" = "Show Delete Option";
+"開啟後，可在此來源的檔案列左滑顯示「刪除」。此設定不會變更 SMB 權限；能否刪除由伺服器依登入帳號判定。" = "Swipe left on a file in this source to reveal Delete. This setting does not change SMB permissions. The server checks the signed-in account’s permissions.";
+"只改顯示名稱或刪除選項不需輸入密碼；更換帳號需重新驗證。" = "Changing only the display name or delete option does not require a password. Changing accounts requires signing in again.";
+"無法保存設定，原設定保留。" = "Could not save the settings. The previous settings were kept.";
+
+/* Finder tag write-back */
+"此檔案暫時無法加入標籤。" = "Tags can't be added to this file right now.";
+"目前帳號無法寫入標籤。" = "This account can't write tags.";
+"此分享不支援寫入 Finder 標籤。" = "This share doesn't support writing Finder tags.";
+"檔案已變更，請重新整理後再試。" = "The file has changed. Refresh and try again.";
+"無法讀取原有標籤，未進行修改。" = "Existing tags couldn't be read. No changes were made.";
+"標籤超過可安全寫入的限制。" = "The tags exceed the safe write limit.";
+"無法確認標籤是否已寫入。請先重新整理。" = "The tag update couldn't be verified. Refresh first.";
+"無法加入標籤，請稍後再試。" = "Couldn't add the tag. Try again later.";
+"新標籤" = "New Tag";
+"關閉" = "Close";
+"輸入新標籤" = "New tag name";
+"正在寫入標籤…" = "Writing tag…";
+"顯示標籤操作" = "Show tag actions";
+"加入" = "Add";
+"可加入（%@）" = "Available to Add (%@)";
+"此檔案暫時無法修改標籤。" = "Tags can't be edited on this file right now.";
+"檔案列表已變更，請重新長按標籤欄。" = "The file list has changed. Press and hold the tag cell again.";
+"伺服器未接受標籤變更，請重新整理後再試。" = "The server didn't accept the tag change. Refresh and try again.";
+"移除標籤：%@" = "Remove tag: %@";
+"無法完成播放清理，請停止返回檔案列表。" = "Playback cleanup did not complete. Stop and return to the file list.";
+
+"從候選移除標籤：%@" = "Remove tag from suggestions: %@";
+"無法保存標籤候選。" = "Could not save tag suggestions.";

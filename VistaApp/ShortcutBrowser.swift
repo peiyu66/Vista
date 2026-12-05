@@ -57,6 +57,263 @@ import Observation
             loading=false;loadMore()
         }
     }
+    private let finderTagHistoryStore:FinderTagHistoryStore
+    private var finderTagHistory:[UUID:FinderTagHistory] = [:]
+    private var dirtyFinderTagHistory:Set<UUID> = []
+    private var tagWriteInFlight = false
+
+    private var finderTagWriteFixture: Bool {
+        #if DEBUG
+        testing && ProcessInfo.processInfo.arguments.contains("--finder-tag-write-fixture")
+        #else
+        false
+        #endif
+    }
+    private func tagHistory(for source:UUID) -> FinderTagHistory? {
+        if let history=finderTagHistory[source] {return history}
+        guard let history=try? finderTagHistoryStore.load(for:source) else {return nil}
+        finderTagHistory[source]=history
+        return history
+    }
+    private func rememberFinderTags(_ state:FinderTagState,source:SavedSource,explicitlyAdded:FinderTag?=nil) {
+        guard source.kind == .smb || finderTagWriteFixture,case .loaded(let tags)=state,!tags.isEmpty,
+              tagHistory(for:source.id) != nil else {return}
+        if finderTagHistory[source.id]?.remember(tags,explicitlyAdded:explicitlyAdded) == true {
+            dirtyFinderTagHistory.insert(source.id)
+        }
+    }
+    private func saveFinderTagHistory(for source:UUID) {
+        guard dirtyFinderTagHistory.contains(source),let history=finderTagHistory[source] else {return}
+        do {
+            try finderTagHistoryStore.save(history,for:source)
+            dirtyFinderTagHistory.remove(source)
+        } catch {notice=VistaL10n.text("無法保存標籤候選。")}
+    }
+    func suggestedFinderTags(excluding applied:[FinderTag]) -> [FinderTag] {
+        guard let source else {return []}
+        // Reading all currently loaded rows never requires extra SMB requests.
+        let current=entries.flatMap { entry -> [FinderTag] in
+            if case .loaded(let tags)=entry.finderTags {return tags}
+            return []
+        }
+        return (finderTagHistory[source.id] ?? FinderTagHistory()).suggestions(current:current,excluding:applied)
+    }
+    func forgetSuggestedFinderTag(_ tag:FinderTag,on target:FinderTagTarget) -> String? {
+        guard sourceID==target.sourceID,components==target.path,generation==target.generation,
+              let entry=entries.first(where:{$0.id==target.entry.id}),
+              !entry.finderTags.displayTags.contains(where:{FinderTagParser.nameKey($0.name)==FinderTagParser.nameKey(tag.name)})
+        else {return VistaL10n.text("檔案列表已變更，請重新長按標籤欄。")}
+        guard var history=tagHistory(for:target.sourceID) else {return VistaL10n.text("無法保存標籤候選。")}
+        history.forget(tag)
+        do {
+            try finderTagHistoryStore.save(history,for:target.sourceID)
+            finderTagHistory[target.sourceID]=history
+            dirtyFinderTagHistory.remove(target.sourceID)
+            return nil
+        } catch {return VistaL10n.text("無法保存標籤候選。")}
+    }
+    func canAddFinderTag(_ entry: FileEntry) -> Bool {
+        !loading && !tagsLoading && finderTagEditAllowed(entry)
+    }
+    private func finderTagEditAllowed(_ entry: FileEntry) -> Bool {
+        guard tagsVisible,!editing,!isHostRoot,!tagWriteInFlight,!deletingFile,playback == nil,
+              let source,(source.kind == .smb || finderTagWriteFixture),entry.kind == .video,entry.isBrowserVisible,
+              SavedLocations.validComponent(entry.name),!entry.name.contains(":"),
+              entry.finderTags.isConfirmed || entry.finderTags == .unavailable else {return false}
+        if finderTagWriteFixture {return true}
+        return !testing && !source.isDemo && listingSession != nil && entry.byteSize != nil && entry.modifiedAt != nil
+    }
+    struct FinderTagTarget {
+        let sourceID: UUID
+        let path: [String]
+        let generation: Int
+        let entry: FileEntry
+    }
+    func finderTagTarget(_ entry: FileEntry) -> FinderTagTarget? {
+        guard let sourceID, canAddFinderTag(entry) else {return nil}
+        return FinderTagTarget(sourceID:sourceID,path:components,generation:generation,entry:entry)
+    }
+    func editFinderTag(_ edit: FinderTagParser.Edit, on target: FinderTagTarget,manuallyEntered:Bool) async -> String? {
+        let requested=target.entry
+        guard let source, source.id==target.sourceID,components==target.path,generation==target.generation,
+              let entry=entries.first(where:{$0.id==requested.id}),
+              entry.byteSize==requested.byteSize,entry.modifiedAt==requested.modifiedAt,
+              entry.createdAt==requested.createdAt else {
+            return VistaL10n.text("檔案列表已變更，請重新長按標籤欄。")
+        }
+        // Once the popover captured a live row, an incidental tag refresh must not reject a keyboard submission.
+        guard finderTagEditAllowed(entry) else {return VistaL10n.text("此檔案暫時無法修改標籤。")}
+        let token=generation, path=components, session=listingSession
+        let diagnostics=LifecycleDiagnostics.shared
+        let trace=VistaDiagnostics.enabled ? diagnostics.nextID() : 0
+        let traceContext=LifecycleRequestContext(request:trace)
+        var phase:Double=1
+        func record(_ outcome:Double,reason:SMBDirectoryProvider.FinderTagWriteFailure?=nil) {
+            guard VistaDiagnostics.enabled else {return}
+            var fields:[LifecycleField:Double]=[.request:Double(trace),.phase:phase,.outcome:outcome]
+            if let reason {fields[.detail]=Double(reason.rawValue)}
+            diagnostics.record(.finderTagEdit,fields)
+        }
+        tagWriteInFlight=true
+        let resumeRead=tagsLoading
+        if resumeRead {tagRevision += 1;tagTask?.cancel();tagTask=nil;tagsLoading=false}
+        defer {
+            tagWriteInFlight=false
+            if resumeRead,generation==token {loadTags()}
+        }
+        do {
+            let directory=DirectoryPath(mediaPath(path,source:source))
+            func write(isRetry:Bool) async throws -> FinderTagState {
+                if finderTagWriteFixture {
+                    #if DEBUG
+                    let flags=ProcessInfo.processInfo.arguments
+                    if flags.contains("--finder-tag-write-denied") {
+                        throw SMBDirectoryProvider.FinderTagWriteFailure.denied
+                    }
+                    if flags.contains("--finder-tag-write-unconfirmed-first") && !isRetry {
+                        throw SMBDirectoryProvider.FinderTagWriteFailure.unconfirmed
+                    }
+                    if flags.contains("--finder-tag-write-fail-once") && !isRetry {
+                        throw SMBDirectoryProvider.FinderTagWriteFailure.failed
+                    }
+                    #endif
+                    let before=entry.finderTags.displayTags
+                    let raw = entry.finderTags == .unavailable ? nil : try PropertyListSerialization.data(
+                        fromPropertyList:before.map{"\($0.name)\n\($0.color)"},format:.binary,options:0)
+                    return (try FinderTagParser.editing(edit,in:raw) ?? raw).map(FinderTagParser.parse) ?? .loaded([])
+                }
+                guard let session else {throw SMBDirectoryProvider.FinderTagWriteFailure.unavailable}
+                return try await LifecycleContext.$request.withValue(traceContext) {
+                    try await session.editFinderTag(edit,on:entry,in:directory)
+                }
+            }
+            let result: FinderTagState
+            do {result=try await write(isRetry:false)}
+            catch SMBDirectoryProvider.FinderTagWriteFailure.failed {
+                // Generic failures here are before a write that could have reached the server.
+                // Possible writes without confirmation are separately reported as .unconfirmed.
+                record(2,reason:.failed)
+                phase=2
+                try Task.checkCancellation()
+                guard generation==token,sourceID==source.id,components==path,playback==nil else {record(1);return nil}
+                if !finderTagWriteFixture {
+                    guard let session else {throw SMBDirectoryProvider.FinderTagWriteFailure.unavailable}
+                    try await LifecycleContext.$request.withValue(traceContext) {
+                        try await session.refreshFinderTagTarget(entry,in:directory)
+                    }
+                }
+                try Task.checkCancellation()
+                guard generation==token,sourceID==source.id,components==path,playback==nil else {record(1);return nil}
+                record(0)
+                phase=3
+                result=try await write(isRetry:true)
+            }
+            record(0)
+            guard generation==token,sourceID==source.id,components==path else {return nil}
+            if let index=entries.firstIndex(where:{$0.id==entry.id}) {
+                entries[index].finderTags=result
+                rememberFinderTags(result,source:source,explicitlyAdded:manuallyEntered && edit.shouldExist ? edit.tag:nil)
+                saveFinderTagHistory(for:source.id)
+                if sort.field == .tags {finishTagSort()}
+            }
+            return nil
+        } catch {
+            guard !Task.isCancelled,generation==token,sourceID==source.id,components==path else {record(1);return nil}
+            let reason=error as? SMBDirectoryProvider.FinderTagWriteFailure
+            record(2,reason:reason ?? .failed)
+            switch reason {
+            case .denied:return VistaL10n.text("目前帳號無法寫入標籤。")
+            case .unsupported:return VistaL10n.text("此分享不支援寫入 Finder 標籤。")
+            case .targetChanged:return VistaL10n.text("檔案已變更，請重新整理後再試。")
+            case .invalidExistingTags:return VistaL10n.text("無法讀取原有標籤，未進行修改。")
+            case .limit:return VistaL10n.text("標籤超過可安全寫入的限制。")
+            case .unconfirmed:
+                if generation==token,sourceID==source.id,components==path,
+                   let index=entries.firstIndex(where:{$0.id==entry.id}) {entries[index].finderTags = .failed}
+                return VistaL10n.text("無法確認標籤是否已寫入。請先重新整理。")
+            default:return VistaL10n.text("伺服器未接受標籤變更，請重新整理後再試。")
+            }
+        }
+    }
+
+    struct FileDeletion {
+        let sourceID: UUID
+        let path: [String]
+        let entry: FileEntry
+    }
+    private(set) var deletingFile = false
+    private var deletedFixtureEntries: Set<String> = []
+    var deleteFixtureEnabled: Bool {
+        #if DEBUG
+        testing && ProcessInfo.processInfo.arguments.contains("--smb-delete-fixture")
+        #else
+        false
+        #endif
+    }
+    func fileDeletionCandidate(_ entry: FileEntry) -> FileDeletion? {
+        guard let source, !editing, !isHostRoot, !deletingFile, playback == nil, entry.kind == .video,
+              entry.isBrowserVisible, SavedLocations.validComponent(entry.name), !entry.name.contains(":"),
+              entries.contains(where: { $0.id == entry.id }) else { return nil }
+        if deleteFixtureEnabled {
+            guard !ProcessInfo.processInfo.arguments.contains("--smb-delete-fixture-off") else { return nil }
+        } else {
+            guard !testing, !source.isDemo, source.kind == .smb, source.showsSMBDeleteOption == true, listingSession != nil,
+                  entry.byteSize != nil, entry.modifiedAt != nil else { return nil }
+        }
+        return FileDeletion(sourceID: source.id, path: components, entry: entry)
+    }
+    func deleteFile(_ target: FileDeletion) {
+        let entry = target.entry
+        guard let source, source.id == target.sourceID, components == target.path,
+              fileDeletionCandidate(entry) != nil else { return }
+        let directory = DirectoryPath(mediaPath(target.path, source: source))
+        let session = listingSession
+        let token = generation
+        deletingFile = true
+        notice = nil
+        Task {
+            defer { deletingFile = false }
+            do {
+                let removed: Bool
+                if deleteFixtureEnabled {
+                    if ProcessInfo.processInfo.arguments.contains("--smb-delete-denied") { throw POSIXError(.EACCES) }
+                    removed = deletedFixtureEntries.insert(entry.name).inserted
+                } else if let session {
+                    removed = try await session.removeListedVideo(entry, in: directory)
+                } else { return }
+                guard generation == token, sourceID == target.sourceID, components == target.path else { return }
+                if removed { reloadRightAfterFileChange() }
+                else { notice = VistaL10n.text("檔案已變更或無法核對，未刪除。請重新整理後再試。") }
+            } catch {
+                guard generation == token, sourceID == target.sourceID, components == target.path else { return }
+                switch SMBDirectoryProvider.recoveryDisposition(for: error) {
+                case .permissionDenied, .authenticationRequired:
+                    notice = VistaL10n.text("目前登入的帳號無法刪除此檔案。")
+                case .serverRejected:
+                    notice = VistaL10n.text("伺服器拒絕刪除，檔案可能正在使用。")
+                default:
+                    if let session { await session.invalidateDirectory(directory) }
+                    guard generation == token, sourceID == target.sourceID, components == target.path else { return }
+                    reloadRightAfterFileChange()
+                    notice = VistaL10n.text("無法確認刪除結果，已重新查詢資料夾。")
+                }
+            }
+        }
+    }
+    private func reloadRightAfterFileChange() {
+        // New provider snapshot means old offsets and in-flight results are no longer valid.
+        request?.cancel()
+        generation += 1
+        capabilityTask?.cancel(); capabilityTask = nil
+        tagRevision += 1; tagTask?.cancel(); tagsLoading = false
+        tagsPaused = false; refreshTagSort = sort.field == .tags
+        tagSortMessage = nil; tagProgress = 0; tagUnresolved = 0
+        // Keep the left listing, selection and layout. Restart only a pending left request.
+        if parentLoading { parentRequest?.cancel(); parentLoading = false; loadParent() }
+        entries = []; nextOffset = 0; error = nil; selection = nil; listingSession = nil
+        loading = false
+        loadMore()
+    }
     var visibleSort:DirectorySort {sort.field == .tags && !tagsAvailable ? DirectorySort():sort}
     private func recordTagEvidence(id:UUID,endpoint:String) {
         guard let index=saved.sources.firstIndex(where:{$0.id==id}),
@@ -197,6 +454,7 @@ import Observation
     var server=""
     var username=""
     var password=""
+    var draftShowsSMBDeleteOption = false
     var connectionName=""
     var selection: String?
     var playback:BrowserPlayback?
@@ -243,6 +501,9 @@ import Observation
         credentials=SMBCredentialStore(service:testFixture ? "org.peiyu66.Vista.BrowserPrototype.ui-test-only":"org.peiyu66.Vista.BrowserPrototype.smb.v1")
         let root=FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
         store=SavedLocationStore(url:root.appendingPathComponent(testFixture ? "shortcut-ui-fixture.json" : "saved-locations.json"))
+        let tagDirectory=root.appendingPathComponent(testFixture ? "FinderTagHistoryUITest":"FinderTagHistory.v1",isDirectory:true)
+        finderTagHistoryStore=FinderTagHistoryStore(directory:tagDirectory)
+        if testFixture && resetFixture {try? FileManager.default.removeItem(at:tagDirectory)}
         do {
             if testFixture && resetFixture { try store.save(.emptyPrototype) }
             saved=try store.load()
@@ -261,6 +522,9 @@ import Observation
                 var source=SavedSource(kind:.smb,name:"測試分享",server:"test-nas.example.test",share:"Videos",username:"original-user")
                 if ProcessInfo.processInfo.arguments.contains("--legacy-tag-mac") {source.tagPolicy = .mac}
                 saved.sources.append(source)
+                if ProcessInfo.processInfo.arguments.contains("--smb-delete-settings-fixture") {
+                    saved.sources.append(SavedSource(kind:.smb,name:"第二個 SMB",server:"other-nas.example.test",username:"other-user"))
+                }
                 if ProcessInfo.processInfo.arguments.contains("--source-shortcut-fixture") {saved.shortcuts.append(FolderShortcut(sourceID:source.id,components:["Movies"],name:"保留的捷徑"));saved.shortcuts.append(FolderShortcut(sourceID:source.id,components:[],name:"分享根捷徑"));saved.shortcuts.append(FolderShortcut(sourceID:saved.sources[0].id,components:["影片"],name:"其他主機外的捷徑"))}
                 saved=saved.migratedHosts()
                 if ProcessInfo.processInfo.arguments.contains("--saved-login-fixture"),let index=saved.sources.firstIndex(where:{$0.id==source.id}) {
@@ -441,7 +705,21 @@ import Observation
                 let page:DirectoryPage
                 var appliedOffset=offset
                 var resolvedLocalTitle:String?
-                if testing,ProcessInfo.processInfo.arguments.contains("--refresh-directory-fixture") {
+                if deleteFixtureEnabled {
+                    var items = (1...101).compactMap { index -> FileEntry? in
+                        let name = String(format: "測試 %03d.mp4", index)
+                        return deletedFixtureEntries.contains(name) ? nil : FileEntry(name, .video)
+                    }
+                    if ProcessInfo.processInfo.arguments.contains("--name-divider-fit-fixture") {
+                        items.append(FileEntry("測試 000 長檔名 Mixed-width playback sample 2026.mp4", .video))
+                    }
+                    if ProcessInfo.processInfo.arguments.contains("--smb-delete-folder-fixture") {
+                        items.append(FileEntry("測試資料夾", .directory))
+                    }
+                    let entries = visibleSort.sorted(items)
+                    let start = min(offset, entries.count), end = min(start + 100, entries.count)
+                    page = DirectoryPage(entries: Array(entries[start..<end]), nextOffset: end < entries.count ? end : nil)
+                } else if testing,ProcessInfo.processInfo.arguments.contains("--refresh-directory-fixture") {
                     let revision=refreshFixtureRevision
                     if revision>0 {try? await Task.sleep(for:.milliseconds(500))}
                     if revision==1 && ProcessInfo.processInfo.arguments.contains("--refresh-failure-fixture") {throw URLError(.networkConnectionLost)}
@@ -573,6 +851,7 @@ import Observation
         tagSortMessage=VistaL10n.text("正在讀取標籤")
         tagsLoading=true
         tagTask=Task {
+            defer {saveFinderTagHistory(for:source.id)}
             var working=entries
             let indices=Dictionary(uniqueKeysWithValues:working.enumerated().map{($0.element.id,$0.offset)})
             for (position,entry) in pending.enumerated() {
@@ -621,12 +900,14 @@ import Observation
                 } else {state = .failed}
                 guard !Task.isCancelled,token==generation,revision==tagRevision,tagsNeeded else{return}
                 working[index].finderTags=state
+                rememberFinderTags(state,source:source)
                 if source.kind == .smb,TagSupportEvidence.tags(state),
                    let savedIndex=saved.sources.firstIndex(where:{$0.id==source.id}),
                    saved.sources[savedIndex].tagEvidenceEndpoint != TagSupportEvidence.endpoint(source.server) {
                     saved.sources[savedIndex].tagEvidenceEndpoint=TagSupportEvidence.endpoint(source.server);persist()
                 }
                 if (position+1)%32==0 || position==pending.count-1 {
+                    saveFinderTagHistory(for:source.id)
                     entries=working;tagProgress=entries.count-pending.count+position+1
                 }
             }
@@ -778,6 +1059,7 @@ notice=VistaL10n.text("無法保存捷徑順序；原順序保留。")}
         if !editing {normalContext=sourceID.map{($0,components,shortcutID)};editing=true}
         showingConnection=true;connectionSourceID=existing?.id;server=existing?.server ?? ""
         username=existing?.username ?? "";connectionName=existing?.name ?? "";password="";error=nil;notice=nil
+        draftShowsSMBDeleteOption = existing?.showsSMBDeleteOption == true
     }
     func connect() {
         let input=ConnectionInput(server:server,share:fallbackAuthentication ? manualShare:"IPC$",username:username)
@@ -786,16 +1068,22 @@ notice=VistaL10n.text("無法保存捷徑順序；原順序保留。")}
         let name=connectionName.trimmingCharacters(in:.whitespacesAndNewlines).nonempty ?? input.server
         guard SavedLocations.validName(name) else {error=VistaL10n.text("連線名稱太長或含無效字元。");return}
         guard storageHealthy else {error=VistaL10n.text("無法保存設定；請先處理設定讀取問題。");return}
+        let showsDelete = draftShowsSMBDeleteOption
         if let existing=saved.sources.first(where:{$0.id==connectionSourceID}),input.username==existing.username,secret.isEmpty,!reauthenticating {
             var candidate=saved
-            if let index=candidate.sources.firstIndex(where:{$0.id==id}) {candidate.sources[index].name=name;candidate.sources[index].tagPolicy=nil
+            if let index=candidate.sources.firstIndex(where:{$0.id==id}) {
+                candidate.sources[index].name=name
+                candidate.sources[index].showsSMBDeleteOption=showsDelete ? true : nil
+                if name != existing.name { candidate.sources[index].tagPolicy=nil }
             }
             do {
                 try store.save(candidate);saved=candidate;showingConnection=false;error=nil
-                sampledFolders.removeAll();bonjourAttempted.remove(id)
-                if sourceID==id {tagsVisibilityChanged();detectTagSupport()}
+                if name != existing.name {
+                    sampledFolders.removeAll();bonjourAttempted.remove(id)
+                    if sourceID==id {tagsVisibilityChanged();detectTagSupport()}
+                }
             }
-            catch {self.error=VistaL10n.text("無法保存名稱，原設定保留。")}
+            catch {self.error=VistaL10n.text("無法保存設定，原設定保留。")}
             return
         }
         if testing && !syntheticAuthentication {error=VistaL10n.text("測試連線未通過，原設定保留。");offerFallbackAuthentication=true;return}
@@ -813,6 +1101,7 @@ notice=VistaL10n.text("無法保存捷徑順序；原順序保留。")}
                 let credentialID=UUID()
                 var source=SavedSource(id:id,kind:.smb,name:name,server:input.server.trimmingCharacters(in:.whitespacesAndNewlines),share:"",username:input.username)
                 source.credentialID=credentialID
+                source.showsSMBDeleteOption=showsDelete ? true : nil
                 if let oldSource,TagSupportEvidence.endpoint(oldSource.server)==TagSupportEvidence.endpoint(source.server) {
                     source.tagEvidenceEndpoint=oldSource.tagEvidenceEndpoint
                 }
@@ -888,6 +1177,13 @@ struct ShortcutBrowserView: View {
     @ScaledMetric(relativeTo:.body) private var dateColumnWidth:CGFloat=220
     @ScaledMetric(relativeTo:.body) private var sizeColumnWidth:CGFloat=120
     @State private var customWidths:[DirectorySort.Field:CGFloat]=[:]
+    @State private var pendingFileDeletion: ShortcutBrowserModel.FileDeletion?
+    private struct SwipeRowKey:Equatable {
+        let source:UUID
+        let path:[String]
+        let entry:String
+    }
+    @State private var revealedDeleteRow:SwipeRowKey?
     @State private var discovery=SMBDiscovery()
     @State private var browsingNetwork=false
     @State private var removingSource:SavedSource?
@@ -917,6 +1213,10 @@ struct ShortcutBrowserView: View {
         }
         if args.contains("--shortcut-ui-tests") && args.contains("--columns-preview") {
             initial.saved = .emptyPrototype
+            if args.contains("--finder-tag-write-fixture") {
+                // Keep the same synthetic source when a UI test restarts the app.
+                initial.saved.sources[0].id=UUID(uuidString:"6486C169-DA5D-4169-A560-B1FD288B759C")!
+            }
             let shortcut=FolderShortcut(sourceID:initial.saved.sources[0].id,components:["影片","電影","科幻"],name:"科幻")
             initial.saved.shortcuts=[shortcut];initial.saved.lastShortcutID=shortcut.id;initial.showCreated=true
             if ProcessInfo.processInfo.arguments.contains("--tags-preview") {
@@ -953,6 +1253,16 @@ struct ShortcutBrowserView: View {
                 else { directory }
             }.frame(maxWidth:.infinity,maxHeight:.infinity)
         }.frame(minWidth:880,minHeight:620)
+        .disabled(model.deletingFile)
+        .alert(VistaL10n.text("從伺服器刪除檔案？"),
+               isPresented: Binding(get:{pendingFileDeletion != nil},set:{if !$0 {pendingFileDeletion = nil}}),
+               presenting: pendingFileDeletion) { target in
+            Button(VistaL10n.text("取消"), role:.cancel) { pendingFileDeletion = nil }
+            Button(VistaL10n.text("刪除"), role:.destructive) { model.deleteFile(target) }
+                .accessibilityIdentifier("confirmDeleteSMBFile")
+        } message: { target in
+            Text(VistaL10n.text("「%@」將從伺服器刪除，可能無法復原。", target.entry.name))
+        }
         .opacity(model.playback == nil ? 1:0)
         .allowsHitTesting(model.playback == nil).accessibilityHidden(model.playback != nil)
         .overlay {
@@ -1274,6 +1584,17 @@ shortcutDrag=nil;shortcutInsertion=nil}
     private func bounds(_ field:DirectorySort.Field) -> ClosedRange<CGFloat> {
         switch field {case .name:return 160...600;case .modified,.created:return 140...360;case .size:return 100...240;case .tags:return 100...260}
     }
+    private let listingLeadingInset: CGFloat = 18
+    private let listingTrailingInset: CGFloat = 10
+    private var listingHorizontalAllowance: CGFloat { 20 + listingLeadingInset + listingTrailingInset }
+    private let automaticNameMinimum:CGFloat=200
+    /// Use identical width and leading alignment for header and file rows, including
+    /// when fitting leaves surplus space or the fixed columns exceed the viewport.
+    private func listingCanvasWidth(available:CGFloat)->CGFloat {
+        let columns=visibleColumns
+        let fixed=columns.reduce(CGFloat(0)) {$0+width($1,available:available)}
+        return max(available,listingHorizontalAllowance+fixed+CGFloat(max(0,columns.count-1))*8)
+    }
     private func width(_ field:DirectorySort.Field,available:CGFloat) -> CGFloat {
         if let custom=customWidths[field] {return custom}
         switch field {
@@ -1282,7 +1603,7 @@ shortcutDrag=nil;shortcutInsertion=nil}
         case .tags:return 150
         case .name:
             let other=visibleColumns.filter{$0 != .name}.reduce(CGFloat(0)) {$0+width($1,available:available)+8}
-            return max(200,available-40-other)
+            return max(automaticNameMinimum,available-listingHorizontalAllowance-other)
         }
     }
     private func resize(_ field:DirectorySort.Field,to value:CGFloat) {
@@ -1303,8 +1624,19 @@ shortcutDrag=nil;shortcutInsertion=nil}
         let measured=texts.reduce(CGFloat(0)) {max($0,($1 as NSString).size(withAttributes:[.font:font]).width)}
         let title:String
         switch field {case .name:title=VistaL10n.text("名稱");case .modified:title=VistaL10n.text("修改日期");case .created:title=VistaL10n.text("製作日期");case .size:title=VistaL10n.text("檔案大小");case .tags:title=VistaL10n.text("標籤")}
-        let header=(title as NSString).size(withAttributes:[.font:UIFont.preferredFont(forTextStyle:.subheadline)]).width+(field == .size ? 37:field == .tags ? 93:85)
-        resize(field,to:max(ceil(measured)+(field == .name ? 38:12),ceil(header)))
+        let titleWidth=(title as NSString).size(withAttributes:[.font:UIFont.preferredFont(forTextStyle:.subheadline)]).width
+        let headerChrome:CGFloat
+        switch field {
+        case .name: headerChrome=BrowserColumnMetrics.resizeTargetSide+64 // label inset, sort arrow and breathing room
+        case .size: headerChrome=37
+        case .tags: headerChrome=93
+        default: headerChrome=85
+        }
+        let bodyChrome = field == .name
+            ? BrowserColumnMetrics.nameIconWidth + BrowserColumnMetrics.nameIconSpacing + BrowserColumnMetrics.nameDividerReserve
+            : 12
+        let natural=max(ceil(measured)+bodyChrome,ceil(titleWidth+headerChrome))
+        resize(field,to:field == .name ? max(natural,automaticNameMinimum):natural)
     }
     private func columnHeader(_ title:String,_ field:DirectorySort.Field,available:CGFloat) -> some View {
         let currentWidth=width(field,available:available)
@@ -1348,6 +1680,10 @@ shortcutDrag=nil;shortcutInsertion=nil}
                     }
                     Spacer()
                     #if DEBUG
+                    if model.deleteFixtureEnabled {
+                        Text(model.entries.contains(where: {$0.name == "測試 101.mp4"}) ? "101 ready" : "101 pending")
+                            .accessibilityIdentifier("deleteFixturePageBoundary")
+                    }
                     if ProcessInfo.processInfo.arguments.contains("--window-resize-test") && ProcessInfo.processInfo.arguments.contains("--shortcut-ui-tests") {
                         Button(VistaL10n.text("窄窗")){testWindowWidth(880)}.accessibilityIdentifier("testNarrowWindow")
                         Button(VistaL10n.text("寬窗")){testWindowWidth(1400)}.accessibilityIdentifier("testWideWindow")
@@ -1416,39 +1752,14 @@ shortcutDrag=nil;shortcutInsertion=nil}
                                 if model.showSize {columnHeader(VistaL10n.text("檔案大小"),.size,available:geometry.size.width-16)}
                                 if model.tagsVisible {columnHeader(VistaL10n.text("標籤"),.tags,available:geometry.size.width-16)}
                                 Color.clear.frame(width:12,height:1)
-                            }.padding(.horizontal,10).padding(.vertical,8)
-                            .frame(width:max(geometry.size.width-16,40+visibleColumns.reduce(CGFloat(0)){$0+width($1,available:geometry.size.width-16)}+CGFloat(visibleColumns.count-1)*8),alignment:.leading)
+                            }.padding(.leading,listingLeadingInset).padding(.trailing,listingTrailingInset).padding(.vertical,8)
+                            .frame(width:listingCanvasWidth(available:geometry.size.width-16),alignment:.leading)
                             .frame(width:max(0,geometry.size.width-16),alignment:.leading).padding(.horizontal,8).clipped()
                         }
 
-                ScrollView(.vertical) {
-                    LazyVStack(spacing:4) {
+                List {
                         ForEach(model.entries) {entry in
-                            Button {model.open(entry)} label:{
-                                HStack(spacing:8) {
-                                    HStack(spacing:8) {
-                                    Image(systemName:entry.browserSymbolName)
-                                        .foregroundStyle(entry.kind == .directory ? BrowserBluePalette.folder:Color.secondary).font(.body).frame(width:22)
-                                    Text(entry.name).font(.body).lineLimit(2).truncationMode(.middle).frame(maxWidth:.infinity,alignment:.leading).accessibilityIdentifier("entry-name-"+entry.name)
-                                    }.frame(width:model.editing ? nil:width(.name,available:geometry.size.width-16),alignment:.leading)
-                                    if !model.editing && model.showModified {
-                                        Text(BrowserDateText.string(entry.modifiedAt)).font(.body).lineLimit(1).foregroundStyle(.secondary).frame(width:width(.modified,available:geometry.size.width-16),alignment:.leading).accessibilityIdentifier("modified-"+entry.name)
-                                    }
-                                    if !model.editing && model.showCreated {
-                                        Text(BrowserDateText.string(entry.createdAt)).font(.body).lineLimit(1).foregroundStyle(.secondary).frame(width:width(.created,available:geometry.size.width-16),alignment:.leading)
-                                    }
-                                    if !model.editing && model.showSize {
-                                        Text(entry.kind == .directory ? "—":BrowserSizeText.string(entry.byteSize)).font(.body).lineLimit(1).foregroundStyle(.secondary).padding(.trailing,12).frame(width:width(.size,available:geometry.size.width-16),alignment:.trailing).accessibilityIdentifier("size-"+entry.name)
-                                    }
-                                    if !model.editing && model.tagsVisible {
-                                        FinderTagInitials(state:entry.finderTags,availableWidth:max(0,width(.tags,available:geometry.size.width-16)-8)).padding(.leading,8).frame(width:width(.tags,available:geometry.size.width-16),alignment:.leading).accessibilityIdentifier("tags-\(entry.id)")
-                                    }
-                                    Image(systemName:"chevron.right").font(.caption).foregroundStyle(.tertiary).opacity(entry.kind == .directory ? 1:0).frame(width:12)
-                                }.padding(.horizontal,10).padding(.vertical,12).frame(maxWidth:.infinity,alignment:.leading)
-                            }.buttonStyle(.plain)
-                                .background(model.selection==entry.id ? BrowserBluePalette.selection.opacity(BrowserBluePalette.enabled ? 0.24:0.15):.clear,in:Capsule().inset(by:2)).buttonStyle(ColumnHeaderButtonStyle())
-                                .accessibilityValue(model.selection==entry.id ? VistaL10n.text("已選取"):"")
-                                .accessibilityIdentifier("entry-\(entry.name)")
+                            directoryRow(entry,available:geometry.size.width-16)
                         }
                         if model.loading {ProgressView(VistaL10n.text("載入中…")).padding()}
                         if let error=model.error {
@@ -1468,9 +1779,8 @@ shortcutDrag=nil;shortcutInsertion=nil}
                         if model.nextOffset != nil && !model.loading && model.error == nil {
                             Button(VistaL10n.text("載入更多"),action:model.loadMore).padding().onAppear{model.loadMore()}
                         }
-                    }.frame(width:max(geometry.size.width-16,model.editing ? 240:40+visibleColumns.reduce(CGFloat(0)){$0+width($1,available:geometry.size.width-16)}+CGFloat(visibleColumns.count-1)*8)).frame(minHeight:max(0,geometry.size.height-16-(model.editing ? 0:76)),alignment:.topLeading)
-                        .frame(width:max(0,geometry.size.width-16),alignment:.leading).padding(8)
-                }.clipped().id(model.listingRevision).accessibilityIdentifier("directoryScroll")
+                }.listStyle(.plain).clipped().id(model.listingRevision).accessibilityIdentifier("directoryScroll")
+
                 }
                 }.frame(maxWidth:listingMaxWidth,alignment:.topLeading)
             } else {
@@ -1485,6 +1795,111 @@ shortcutDrag=nil;shortcutInsertion=nil}
             }
             if let notice=model.notice {Text(notice).font(.callout).foregroundStyle(.secondary).padding(20).accessibilityIdentifier("prototypeNotice")}
         }
+    }
+    @ViewBuilder private func directoryRow(_ entry:FileEntry,available:CGFloat)->some View {
+        let tagColumnVisible = !model.editing && model.tagsVisible
+        let directory = entry.kind == .directory
+        let tagWidth = tagColumnVisible ? width(.tags,available:available) : 0
+        let tagLeading = tagColumnVisible ? visibleColumns.prefix(while:{$0 != .tags}).reduce(listingLeadingInset) {
+            $0+width($1,available:available)+8
+        } : 0
+        let tagControls = tagColumnVisible ? tagSettings(for:entry) : nil
+        let tagHasAction = tagControls?.canAdd == true || (tagColumnVisible && !entry.finderTags.displayTags.isEmpty)
+        let deletion=model.fileDeletionCandidate(entry)
+        let swipeKey=deletion.map {SwipeRowKey(source:$0.sourceID,path:$0.path,entry:entry.id)}
+        let tagPaused=swipeKey != nil && revealedDeleteRow == swipeKey
+        let fileArea = BrowserFileHitShape(excluding:tagHasAction ? tagLeading..<(tagLeading+tagWidth) : nil)
+        let openButton = Button {model.open(entry)} label:{
+            HStack(spacing:8) {
+                HStack(spacing:BrowserColumnMetrics.nameIconSpacing) {
+                    Image(systemName:entry.browserSymbolName)
+                        .foregroundStyle(directory ? BrowserBluePalette.folder:Color.secondary).font(.body)
+                        .frame(width:BrowserColumnMetrics.nameIconWidth)
+                    Text(entry.name).font(.body).lineLimit(2).truncationMode(.middle)
+                        .frame(maxWidth:.infinity,alignment:.leading).accessibilityIdentifier("entry-name-"+entry.name)
+                }
+                .padding(.trailing,model.editing ? 0:BrowserColumnMetrics.nameDividerReserve)
+                .frame(width:model.editing ? nil:width(.name,available:available),alignment:.leading)
+                if !model.editing && model.showModified {
+                    Text(BrowserDateText.string(entry.modifiedAt)).font(.body).lineLimit(1).foregroundStyle(.secondary)
+                        .frame(width:width(.modified,available:available),alignment:.leading).accessibilityIdentifier("modified-"+entry.name)
+                }
+                if !model.editing && model.showCreated {
+                    Text(BrowserDateText.string(entry.createdAt)).font(.body).lineLimit(1).foregroundStyle(.secondary)
+                        .frame(width:width(.created,available:available),alignment:.leading)
+                }
+                if !model.editing && model.showSize {
+                    Text(directory ? "—":BrowserSizeText.string(entry.byteSize)).font(.body).lineLimit(1)
+                        .foregroundStyle(.secondary).padding(.trailing,12).frame(width:width(.size,available:available),alignment:.trailing)
+                        .accessibilityIdentifier("size-"+entry.name)
+                }
+                if tagColumnVisible {Color.clear.frame(width:tagWidth,height:1).accessibilityHidden(true)}
+                directoryChevron(directory)
+            }
+            .padding(.leading,listingLeadingInset)
+            .padding(.trailing,listingTrailingInset)
+            .padding(.vertical,12)
+            .frame(width:model.editing ? nil:listingCanvasWidth(available:available),alignment:.leading)
+            // The inner canvas can be wider than the List row. Prevent List from
+            // centering its overflow; keep the left edge fixed like the header.
+            .frame(width:model.editing ? nil:max(0,available),alignment:.leading)
+            .frame(maxWidth:.infinity,minHeight:52,alignment:.leading)
+            .contentShape(.interaction,fileArea)
+        }.accessibilityValue(model.selection==entry.id ? VistaL10n.text("已選取"):"")
+            .accessibilityIdentifier("entry-"+entry.name)
+        let row = Group {
+            if directory {openButton.buttonStyle(.plain).hoverEffectDisabled()}
+            else {openButton.buttonStyle(BrowserFileButtonStyle(hitShape:fileArea))}
+        }
+        .overlay(alignment:.leading) {
+            if let tagControls {
+                FinderTagInitials(state:entry.finderTags,availableWidth:max(0,tagWidth-8),
+                                  settings:tagControls,accessibilityID:"tags-"+entry.id,interactionSuppressed:tagPaused)
+                    .frame(width:tagWidth,alignment:.leading)
+                    .padding(.leading,tagLeading)
+            }
+        }
+        .background(!directory && model.selection==entry.id ? BrowserBluePalette.selection.opacity(BrowserBluePalette.enabled ? 0.24:0.15):.clear,in:Capsule().inset(by:2))
+        .listRowInsets(EdgeInsets(top:2,leading:0,bottom:2,trailing:0))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+        // Disable the List host highlight; the file Button supplies an exclusive full-width one.
+        .listRowHoverEffectDisabled()
+        if let deletion,let swipeKey {
+            if #available(visionOS 27.0,*) {
+                row.swipeActions(edge:.trailing,allowsFullSwipe:false) {
+                    revealDeleteButton(for:deletion)
+                } onPresentationChanged: { presented in
+                    if presented {revealedDeleteRow=swipeKey}
+                    else if revealedDeleteRow==swipeKey {revealedDeleteRow=nil}
+                }
+                .onDisappear {if revealedDeleteRow==swipeKey {revealedDeleteRow=nil}}
+            } else {
+                row.swipeActions(edge:.trailing,allowsFullSwipe:false) {revealDeleteButton(for:deletion)}
+            }
+        } else {row}
+    }
+
+    private func revealDeleteButton(for target:ShortcutBrowserModel.FileDeletion)->some View {
+        Button(VistaL10n.text("刪除"),systemImage:"trash",role:.destructive) {
+            pendingFileDeletion=target
+        }.accessibilityIdentifier("deleteSMBFile")
+    }
+
+    private func directoryChevron(_ visible:Bool)->some View {
+        Image(systemName:"chevron.right").font(.caption).foregroundStyle(.tertiary)
+            .opacity(visible ? 1:0).frame(width:12).accessibilityHidden(true)
+    }
+
+    private func tagSettings(for entry:FileEntry) -> FinderTagInitials.Settings {
+        let target=model.finderTagTarget(entry)
+        return .init(canAdd:target != nil,suggestions:{applied in model.suggestedFinderTags(excluding:applied)},forget:{tag in
+            guard let target else {return VistaL10n.text("檔案列表已變更，請重新長按標籤欄。")}
+            return model.forgetSuggestedFinderTag(tag,on:target)
+        },write:{edit,manuallyEntered in
+            guard let target else {return VistaL10n.text("此檔案暫時無法修改標籤。")}
+            return await model.editFinderTag(edit,on:target,manuallyEntered:manuallyEntered)
+        })
     }
     private var formWidth:CGFloat {
         #if DEBUG
@@ -1519,6 +1934,16 @@ shortcutDrag=nil;shortcutInsertion=nil}
             TextField(VistaL10n.text("顯示名稱（選填）"),text:$model.connectionName).keyboardType(.asciiCapable).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("connectionName")
             TextField(VistaL10n.text("使用者名稱"),text:$model.username).keyboardType(.asciiCapable).focused($connectionFocus,equals:.username).textContentType(.username).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("prototypeUsername")
             SecureField(VistaL10n.text("密碼"),text:$model.password).keyboardType(.asciiCapable).textInputAutocapitalization(.never).autocorrectionDisabled().textContentType(.password).accessibilityIdentifier("prototypePassword")
+            if !model.reauthenticating {
+                VStack(alignment:.leading,spacing:5) {
+                    Toggle(isOn:$model.draftShowsSMBDeleteOption) {
+                        Text(VistaL10n.text("顯示刪除選項"))
+                    }.toggleStyle(.switch).accessibilityIdentifier("showSMBDeleteOption")
+                    Text(VistaL10n.text("開啟後，可在此來源的檔案列左滑顯示「刪除」。此設定不會變更 SMB 權限；能否刪除由伺服器依登入帳號判定。"))
+                        .font(.caption).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("showSMBDeleteOptionExplanation")
+                }
+            }
             if model.fallbackAuthentication {
                 TextField(VistaL10n.text("已知分享（用來驗證登入）"),text:$model.manualShare).keyboardType(.asciiCapable).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("fallbackShare")
             }
@@ -1528,7 +1953,7 @@ shortcutDrag=nil;shortcutInsertion=nil}
             Text(model.reauthenticating ? VistaL10n.text("重新輸入帳密，或使用系統提供的密碼自動填入。"):VistaL10n.text("連線設定會保存，密碼存於 Vista 的 Keychain。"))
                 .font(.caption).foregroundStyle(.secondary)
             if model.connectionSourceID != nil && !model.reauthenticating {
-                Text(VistaL10n.text("只改顯示名稱不需輸入密碼；更換帳號需重新驗證。")).font(.caption).foregroundStyle(.secondary)
+                Text(VistaL10n.text("只改顯示名稱或刪除選項不需輸入密碼；更換帳號需重新驗證。")).font(.caption).foregroundStyle(.secondary)
             }
             if let error=model.error {Text(error).foregroundStyle(.orange).accessibilityIdentifier("connectionError")}
             if model.connecting {ProgressView(VistaL10n.text("正在連線…"))}
@@ -1667,6 +2092,19 @@ private struct BubbleLayout:Layout {
     }
 }
 
+private enum BrowserColumnMetrics {
+    static let resizeTargetSide:CGFloat=60
+    static let dividerLineWidth:CGFloat=2
+    static let nameIconWidth:CGFloat=22
+    static let nameIconSpacing:CGFloat=8
+    // The visible stroke is centered in the trailing resize target, not at the cell edge.
+    static let nameDividerReserve=resizeTargetSide/2+dividerLineWidth/2+8
+    // In the tags header the resize target sits inside the trailing edge.
+    // ResizeGripView draws the visible divider through the center of that target.
+    static let tagDividerInset=resizeTargetSide/2
+    static let tagHoverDividerClearance:CGFloat=10
+}
+
 private struct ColumnResizeHandle:UIViewRepresentable {
     let title:String
     let width:CGFloat
@@ -1677,7 +2115,9 @@ private struct ColumnResizeHandle:UIViewRepresentable {
         view.currentWidth=width;view.onResize=onResize;view.onFit=onFit
         view.accessibilityLabel=VistaL10n.text("調整%@欄寬" , String(describing: title));view.accessibilityValue="\(Int(width))"
     }
-    func sizeThatFits(_ proposal:ProposedViewSize,uiView:ResizeGripView,context:Context) -> CGSize? {CGSize(width:60,height:60)}
+    func sizeThatFits(_ proposal:ProposedViewSize,uiView:ResizeGripView,context:Context) -> CGSize? {
+        CGSize(width:BrowserColumnMetrics.resizeTargetSide,height:BrowserColumnMetrics.resizeTargetSide)
+    }
 }
 private final class ResizeGripView:UIView,UIGestureRecognizerDelegate {
     var currentWidth:CGFloat=200
@@ -1700,7 +2140,7 @@ private final class ResizeGripView:UIView,UIGestureRecognizerDelegate {
             shape:.capsule.inset(by:UIEdgeInsets(top:6,left:16,bottom:6,right:16)))
     }
     required init?(coder:NSCoder) {fatalError("init(coder:) has not been implemented")}
-    override func layoutSubviews() {super.layoutSubviews();line.frame=CGRect(x:bounds.midX-1,y:bounds.midY-14,width:2,height:28)}
+    override func layoutSubviews() {super.layoutSubviews();line.frame=CGRect(x:bounds.midX-BrowserColumnMetrics.dividerLineWidth/2,y:bounds.midY-14,width:BrowserColumnMetrics.dividerLineWidth,height:28)}
     func gestureRecognizer(_ gestureRecognizer:UIGestureRecognizer,shouldBeRequiredToFailBy otherGestureRecognizer:UIGestureRecognizer)->Bool {
         gestureRecognizer is UIPanGestureRecognizer && otherGestureRecognizer.view is UIScrollView
     }
@@ -1718,14 +2158,90 @@ private final class ResizeGripView:UIView,UIGestureRecognizerDelegate {
 }
 
 private struct FinderTagInitials:View {
+    struct Settings {
+        var canAdd: Bool
+        var suggestions: ([FinderTag]) -> [FinderTag]
+        var forget: (FinderTag) -> String?
+        var write: (FinderTagParser.Edit,Bool) async -> String?
+    }
     let state:FinderTagState
     let availableWidth:CGFloat
+    let settings:Settings
+    let accessibilityID:String
+    let interactionSuppressed:Bool
     @State private var showingNames=false
+    @State private var showingAddition=false
+    @State private var requestedTag=""
+    @State private var writing=false
+    @State private var capturedForget: ((FinderTag) -> String?)?
+    @State private var capturedWrite: ((FinderTagParser.Edit,Bool) async -> String?)?
+    @State private var writeError:String?
     private var capacity:Int {max(1,Int((availableWidth+4)/32))}
     private var overflow:Bool {state.displayTags.count>capacity}
     private var shown:[FinderTag] {Array(state.displayTags.prefix(overflow ? max(0,capacity-1):capacity))}
+    private var canShow:Bool {!interactionSuppressed && (!state.displayTags.isEmpty || settings.canAdd)}
+    private var choices:[FinderTag] {
+        settings.suggestions(state.displayTags)
+    }
+    private func showNames() {
+        guard canShow else {return}
+        showingAddition=false;requestedTag="";writeError=nil
+        capturedWrite=settings.canAdd ? settings.write:nil
+        capturedForget=settings.canAdd ? settings.forget:nil
+        showingNames=true
+    }
+    private func edit(_ change:FinderTagParser.Edit,manuallyEntered:Bool=false) {
+        guard !writing,let write=capturedWrite ?? (settings.canAdd ? settings.write:nil) else {return}
+        writing=true;writeError=nil
+        Task { @MainActor in
+            let failure=await write(change,manuallyEntered)
+            writing=false;writeError=failure
+            if failure == nil {
+                showingAddition=false;requestedTag=""
+                if settings.canAdd {capturedWrite=settings.write}
+            }
+        }
+    }
+    @ViewBuilder private var candidateSection:some View {
+        let available=choices
+        if !available.isEmpty {
+            Text(VistaL10n.text("可加入（%@）",String(available.count)))
+                .font(.caption).foregroundStyle(.secondary)
+                .accessibilityAddTraits(.isHeader).accessibilityIdentifier("existingFinderTagCount")
+            BubbleLayout(spacing:10) {
+                ForEach(available,id:\.self) {tag in candidateChip(tag)}
+            }
+        }
+    }
+    private func candidateChip(_ tag:FinderTag)->some View {
+        HStack(spacing:0) {
+            Button {edit(.add(tag))} label: {
+                Text(tag.name).multilineTextAlignment(.leading)
+                    .padding(.leading,10).padding(.vertical,5)
+                    .frame(minHeight:44).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+                .accessibilityIdentifier("applyFinderTag-"+tag.name)
+                .disabled(writing || state == .failed)
+            removeChipButton(label:VistaL10n.text("從候選移除標籤：%@",tag.name),
+                             id:"forgetFinderTag-"+tag.name) {
+                writeError=(capturedForget ?? settings.forget)(tag)
+            }.disabled(writing)
+        }
+        .overlay {Capsule().strokeBorder(Color.secondary.opacity(0.65),lineWidth:1).allowsHitTesting(false)}
+    }
+    private func removeChipButton(label:String,id:String,action:@escaping ()->Void)->some View {
+        Button(action:action) {
+            Image(systemName:"xmark").font(.callout).scaleEffect(0.5).foregroundStyle(.secondary)
+                .frame(width:44,height:44)
+                .contentShape(.interaction,Rectangle())
+                .contentShape(.hoverEffect,Circle().inset(by:11))
+                .hoverEffect(.highlight)
+        }.buttonStyle(.plain)
+            .accessibilityLabel(label)
+            .accessibilityIdentifier(id)
+    }
     var body:some View {
-        Group {
+        let cell = Group {
             if !state.displayTags.isEmpty {
                 HStack(spacing:4) {
                     ForEach(Array(shown.enumerated()),id:\.offset) {_,tag in
@@ -1735,23 +2251,125 @@ private struct FinderTagInitials:View {
                     }
                     if overflow {Text("…").frame(width:28,height:28)}
                 }.foregroundStyle(.secondary)
-            } else if state.isVisuallyEmpty {Color.clear.frame(height:28)}
-            else if case .loading=state {ProgressView().controlSize(.small)}
+            } else if case .loading=state {ProgressView().controlSize(.small)}
+            else if state.isVisuallyEmpty {Color.clear.frame(height:28)}
             else {Text(state.label).font(.body).foregroundStyle(.secondary).lineLimit(1)}
-        }.accessibilityElement(children:.ignore).accessibilityLabel(state.label)
-            .help(state == .unavailable ? VistaL10n.text("本次未取得可顯示的標籤；未查詢項目是否仍存在。"):state.label)
+        }.padding(.leading,8).frame(maxWidth:.infinity,minHeight:52,alignment:.leading)
             .contentShape(Rectangle())
-            .highPriorityGesture(LongPressGesture(minimumDuration:0.6).onEnded { _ in
-                if !state.displayTags.isEmpty {showingNames=true}
-            })
-            .accessibilityAction(named:VistaL10n.text("顯示完整標籤")) {if !state.displayTags.isEmpty {showingNames=true}}
-            .popover(isPresented:$showingNames) {
+            .accessibilityElement(children:.ignore).accessibilityLabel(state.label)
+            .accessibilityIdentifier(accessibilityID)
+            .help(state == .unavailable ? VistaL10n.text("本次未取得可顯示的標籤；未查詢項目是否仍存在。"):state.label)
+        // Do not intercept a row's gestures when there is no action or full name to show.
+        Group {
+            if !interactionSuppressed && (canShow || showingNames) {
+                cell.contentShape(.hoverEffect,FinderTagHoverShape())
+                    .hoverEffect(.highlight)
+                    .highPriorityGesture(LongPressGesture(minimumDuration:0.6).onEnded { _ in showNames() })
+                    .accessibilityAction(named:VistaL10n.text(settings.canAdd ? "顯示標籤操作":"顯示完整標籤")) {showNames()}
+            } else {cell.allowsHitTesting(false)}
+        }
+        .onChange(of:interactionSuppressed) {_,paused in if paused {showingNames=false}}
+        .popover(isPresented:$showingNames) {
+            VStack(alignment:.trailing,spacing:0) {
+                Button {showingNames=false} label: {
+                    Text(VistaL10n.text("關閉")).font(.callout).foregroundStyle(.secondary)
+                        .padding(.horizontal,12).frame(minWidth:44,minHeight:44)
+                        .contentShape(.interaction,Rectangle())
+                        .contentShape(.hoverEffect,Capsule())
+                }.buttonStyle(.plain).hoverEffect(.highlight)
+                    .padding(.top,12).padding(.trailing,18)
+                    .accessibilityIdentifier("closeFinderTagMenu")
                 ScrollView {
                     VStack(alignment:.leading,spacing:10) {
-                        ForEach(Array(state.displayTags.enumerated()),id:\.offset) {_,tag in Text(tag.name).font(.body)}
-                    }.padding(20)
-                }.frame(maxWidth:360,maxHeight:360)
+                        if !state.displayTags.isEmpty {
+                            Text(VistaL10n.text("已加入")).font(.caption).foregroundStyle(.secondary)
+                                .accessibilityAddTraits(.isHeader).accessibilityIdentifier("appliedFinderTagHeading")
+                        }
+                        if !state.displayTags.isEmpty {
+                            BubbleLayout(spacing:10) {
+                                ForEach(Array(state.displayTags.enumerated()),id:\.offset) {_,tag in
+                                    let removable=settings.canAdd || capturedWrite != nil
+                                    HStack(spacing:0) {
+                                        Text(tag.name).font(.body)
+                                            .padding(.leading,10).padding(.trailing,removable ? 0:10).padding(.vertical,5)
+                                        if removable {
+                                            removeChipButton(label:VistaL10n.text("移除標籤：%@",tag.name),
+                                                             id:"removeFinderTag-"+tag.name) {
+                                                edit(.remove(tag))
+                                            }.disabled(writing || state == .failed)
+                                        }
+                                    }
+                                    .overlay {Capsule().strokeBorder(Color.secondary.opacity(0.65),lineWidth:1).allowsHitTesting(false)}
+                                }
+                            }
+                        }
+                        if settings.canAdd || capturedWrite != nil || writing || writeError != nil {
+                            Button(VistaL10n.text("新標籤"),systemImage:"plus") {
+                                if !showingAddition,settings.canAdd {capturedWrite=settings.write}
+                                showingAddition.toggle()
+                            }.accessibilityIdentifier("revealFinderTagAddition").disabled(writing)
+                            if showingAddition {
+                                HStack {
+                                    TextField(VistaL10n.text("輸入新標籤"),text:$requestedTag)
+                                        .textFieldStyle(.roundedBorder).accessibilityIdentifier("newFinderTag")
+                                        .onSubmit{if let tag=FinderTagParser.newTag(requestedTag) {edit(.add(tag),manuallyEntered:true)}}
+                                    Button(VistaL10n.text("加入")) {
+                                        if let tag=FinderTagParser.newTag(requestedTag) {edit(.add(tag),manuallyEntered:true)}
+                                    }.disabled(FinderTagParser.newTag(requestedTag)==nil).accessibilityIdentifier("saveNewFinderTag")
+                                }
+                                .disabled(writing || state == .failed)
+                            }
+                            candidateSection
+                            if writing {ProgressView(VistaL10n.text("正在寫入標籤…"))}
+                            if let error=writeError {Text(error).font(.callout).foregroundStyle(.secondary).accessibilityIdentifier("finderTagWriteError")}
+                        }
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                        .padding(.horizontal,18).padding(.top,8)
+                }
+                // Only inset the content; system scroll indicator gets the full viewport width.
+                .scrollIndicators(.automatic,axes:.vertical)
+                .frame(maxHeight:340)
+                .accessibilityIdentifier("finderTagMenuScroll")
             }
+            // Keep the bottom breathing room outside the scrolling content.
+            .padding(.bottom,14).frame(width:460)
+        }
+    }
+}
+
+/// Keep the native gaze highlight inside the tag column without shrinking its long-press region.
+private struct FinderTagHoverShape:Shape {
+    func path(in rect:CGRect)->Path {
+        let leading=min(CGFloat(4),rect.width/4)
+        let divider=max(rect.minX,rect.maxX-BrowserColumnMetrics.tagDividerInset)
+        let margin=min(BrowserColumnMetrics.tagHoverDividerClearance,(divider-rect.minX)/2)
+        let left=min(rect.minX+leading,divider-margin)
+        let bounds=CGRect(x:left,y:rect.minY,width:divider-margin-left,height:rect.height)
+        return Capsule().path(in:bounds)
+    }
+}
+
+/// The button draws a full-row hover effect, but its hit region excludes the actionable tag cell.
+private struct BrowserFileHitShape:Shape {
+    var excluding:Range<CGFloat>?
+    func path(in rect:CGRect)->Path {
+        guard let excluding else{return Path(rect)}
+        let low=min(max(rect.minX+excluding.lowerBound,rect.minX),rect.maxX)
+        let high=min(max(rect.minX+excluding.upperBound,rect.minX),rect.maxX)
+        var result=Path()
+        if low>rect.minX {result.addRect(CGRect(x:rect.minX,y:rect.minY,width:low-rect.minX,height:rect.height))}
+        if high<rect.maxX {result.addRect(CGRect(x:high,y:rect.minY,width:rect.maxX-high,height:rect.height))}
+        return result
+    }
+}
+
+private struct BrowserFileButtonStyle:ButtonStyle {
+    let hitShape:BrowserFileHitShape
+    func makeBody(configuration:Configuration)->some View {
+        configuration.label.opacity(configuration.isPressed ? 0.65:1)
+            .contentShape(.interaction,hitShape)
+            .contentShape(.hoverEffect,Capsule())
+            .hoverEffect(.highlight)
     }
 }
 

@@ -118,6 +118,13 @@ public enum VRInitialViewCompensation {
         requestedTrace=nil;lastCapture=nil
         status = .idle
     }
+    /// Keep the visible basis (including the fallback if tracking failed), not the head's
+    /// direction while the viewer is looking at the navigation control.
+    public func retainCenterForAdjacentFile() {
+        generation += 1
+        requestedTrace=nil;lastCapture=nil
+        status = pose == nil ? .unavailable : .ready
+    }
     public func requestRecenter(trace:VRRecenterTrace?=nil) {
         generation += 1; status = .idle
         requestedTrace=(trace ?? VRRecenterTrace.begin(origin:2,generation:generation)).withGeneration(generation)

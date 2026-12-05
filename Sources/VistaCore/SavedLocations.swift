@@ -10,6 +10,8 @@ public struct SavedSource: Codable, Identifiable, Equatable, Sendable {
     public var hostRoot: Bool?
     public var credentialID: UUID?
     public var localBookmark: Data?
+    // Optional to keep previously saved sources readable. Missing is off.
+    public var showsSMBDeleteOption: Bool?
     public var tagPolicy:TagSupportPolicy?
     public var tagEvidenceEndpoint:String?
     public var providesFinderTags:Bool {

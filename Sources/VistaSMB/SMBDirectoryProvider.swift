@@ -160,6 +160,7 @@ public actor SMBDirectoryProvider: DirectoryProvider, MediaByteSource {
     private var orderedCache: [DirectoryPath: (DirectorySort,[FileEntry])] = [:]
     private var tagCache:[String:(Date,FinderTagState)]=[:]
     private var cacheRevision=0
+    private var tagMutationRevision=0
     private var closed = false
     // Internal injection seam supports no-network manager substitutes in focused lifecycle tests.
     init(manager: SMB2Manager,diagnostics:LifecycleDiagnostics,session:UInt64,leases:SMBOperationLeases=SMBOperationLeases()) {
@@ -316,10 +317,10 @@ public actor SMBDirectoryProvider: DirectoryProvider, MediaByteSource {
         guard path.components.allSatisfy(SavedLocations.validComponent) else {throw URLError(.badURL)}
         let key=path.components.joined(separator:"/")
         if let cached=tagCache[key],Date().timeIntervalSince(cached.0)<60 {return cached.1}
-        let revision=cacheRevision
+        let revision=cacheRevision, tagRevision=tagMutationRevision
         let state=try await SMBTagAdmission.shared.read {await self.readTags(path:key)}
         try Task.checkCancellation()
-        guard !closed,revision==cacheRevision else {throw CancellationError()}
+        guard !closed,revision==cacheRevision,tagRevision==tagMutationRevision else {throw CancellationError()}
         if tagCache.count>=512 {tagCache.removeAll()}
         tagCache[key]=(Date(),state)
         return state
@@ -396,6 +397,134 @@ public actor SMBDirectoryProvider: DirectoryProvider, MediaByteSource {
             diagnostics.finish(operation);return TagSupportEvidence.finderInfo(data)
         } catch {diagnostics.finish(operation,failure:SMBDirectoryProvider.diagnosticFailure(for:error));return false}
     }
+    public func removeListedVideo(_ entry: FileEntry, in directory: DirectoryPath) async throws -> Bool {
+        let components = directory.components + [entry.name]
+        guard entry.kind == .video, entry.isBrowserVisible,
+              components.allSatisfy({ SavedLocations.validComponent($0) && !$0.contains(":") }),
+              let size = entry.byteSize, let modified = entry.modifiedAt else { return false }
+        try Task.checkCancellation()
+        guard !closed, operationLeases.acquire() else { throw SMBDirectoryReadFailure.retired }
+        defer { operationLeases.release() }
+        let removed = try await manager.removeConfirmedRegularFile(
+            atPath: components.joined(separator: "/"), size: size, modifiedAt: modified, createdAt: entry.createdAt
+        )
+        if removed { invalidateDirectory(directory) }
+        return removed
+    }
+
+    public enum FinderTagWriteFailure: Int, Error, Sendable {
+        case unavailable=1, targetChanged, denied, unsupported, invalidExistingTags, limit, unconfirmed, failed
+    }
+
+    // These events use only fixed categories and numeric transport status.
+    private func logFinderTagTransportFailure(_ error:any Error,phase:Double) {
+        guard VistaDiagnostics.enabled else {return}
+        let underlying:any Error
+        if case .unconfirmedAfterSMBFailure(let cause) = error as? SMB2Manager.FinderTagStreamFailure {
+            underlying=cause
+        } else {underlying=error}
+        var values=Self.diagnosticFailure(for:underlying).fields
+        if let status=(underlying as? SMB2OperationFailure)?.ntStatus {values[.smbStatus]=Double(status)}
+        values[.request]=Double(LifecycleContext.request.request)
+        values[.phase]=phase
+        values[.detail]=Double(Self.finderTagWriteFailure(error).rawValue)
+        diagnostics.record(.finderTagEdit,values)
+    }
+
+    /// Uncached, read-only refresh for the original target only. The write opens
+    /// and validates the same file again; never adopt changed attributes as a new target.
+    public func refreshFinderTagTarget(_ entry: FileEntry, in directory: DirectoryPath) async throws {
+        let components=directory.components+[entry.name]
+        guard entry.kind == .video,entry.isBrowserVisible,let size=entry.byteSize,let modified=entry.modifiedAt,
+              components.allSatisfy({SavedLocations.validComponent($0) && !$0.contains(":")}) else {
+            throw FinderTagWriteFailure.targetChanged
+        }
+        try Task.checkCancellation()
+        guard !closed,operationLeases.acquire() else {throw FinderTagWriteFailure.unavailable}
+        defer {operationLeases.release()}
+        let attributes: [URLResourceKey:any Sendable]
+        do {attributes=try await manager.attributesOfItem(atPath:components.joined(separator:"/"))}
+        catch {
+            logFinderTagTransportFailure(error,phase:4)
+            throw Self.finderTagWriteFailure(error)
+        }
+        try Task.checkCancellation()
+        guard !closed else {throw FinderTagWriteFailure.unavailable}
+        guard attributes[.fileResourceTypeKey] as? URLFileResourceType == .regular,
+              (attributes[.fileSizeKey] as? NSNumber)?.int64Value == size,
+              attributes[.contentModificationDateKey] as? Date == modified,
+              entry.createdAt == nil || attributes[.creationDateKey] as? Date == entry.createdAt else {
+            throw FinderTagWriteFailure.targetChanged
+        }
+    }
+
+    public func editFinderTag(_ edit: FinderTagParser.Edit, on entry: FileEntry, in directory: DirectoryPath) async throws -> FinderTagState {
+        let components = directory.components + [entry.name]
+        guard entry.kind == .video, entry.isBrowserVisible, let size=entry.byteSize, let modified=entry.modifiedAt,
+              components.allSatisfy({SavedLocations.validComponent($0) && !$0.contains(":")}) else {
+            throw FinderTagWriteFailure.targetChanged
+        }
+        try Task.checkCancellation()
+        guard !closed,operationLeases.acquire() else {throw FinderTagWriteFailure.unavailable}
+        defer {operationLeases.release()}
+        let path=components.joined(separator:"/")
+        // A read that started before this write must not publish old data after it.
+        tagMutationRevision += 1
+        let revision=cacheRevision, tagRevision=tagMutationRevision
+        tagCache.removeValue(forKey:path)
+        do {
+            let bytes = try await manager.updateFinderTagStream(atPath:path,size:size,modifiedAt:modified,createdAt:entry.createdAt) {
+                try FinderTagParser.editing(edit,in:$0)
+            }
+            let state: FinderTagState = bytes.map(FinderTagParser.parse) ?? .loaded([])
+            guard case .loaded(let tags)=state,
+                  tags.contains(where:{FinderTagParser.nameKey($0.name)==FinderTagParser.nameKey(edit.tag.name)}) == edit.shouldExist else {
+                throw FinderTagWriteFailure.unconfirmed
+            }
+            guard !closed,revision==cacheRevision,tagRevision==tagMutationRevision else {return state}
+            tagMutationRevision += 1
+            if tagCache.count>=512 {tagCache.removeAll()}
+            tagCache[path]=(Date(),state)
+            return state
+        } catch {
+            // Do not reuse any cached read that occurred while the write was pending.
+            tagMutationRevision += 1;tagCache.removeValue(forKey:path)
+            logFinderTagTransportFailure(error,phase:5)
+            throw Self.finderTagWriteFailure(error)
+        }
+    }
+
+    nonisolated static func finderTagWriteFailure(_ error: any Error) -> FinderTagWriteFailure {
+        if let error=error as? FinderTagWriteFailure {return error}
+        if let error=error as? FinderTagParser.AdditionFailure {
+            switch error {
+            case .invalidExistingTags:return .invalidExistingTags
+            case .invalidName,.tooLarge,.tooManyTags:return .limit
+            }
+        }
+        if let error=error as? SMB2Manager.FinderTagStreamFailure {
+            switch error {
+            case .unsafePath,.targetChanged:return .targetChanged
+            case .streamTooLarge,.unsafeReplacement:return .limit
+            case .unconfirmed,.unconfirmedAfterSMBFailure:return .unconfirmed
+            }
+        }
+        if let failure=error as? SMB2OperationFailure, failure.origin == .response {
+            switch failure.ntStatus {
+            case 0xC00000BB,0xC000004F: return .unsupported // STATUS_NOT_SUPPORTED, STATUS_EAS_NOT_SUPPORTED
+            case 0xC0000043: return .failed // sharing violation is not an account denial
+            default:break
+            }
+            switch failure.posixCode {
+            case EACCES,EPERM,EROFS:return .denied
+            case ENOTSUP:return .unsupported
+            case ENOENT,ENOTDIR,EEXIST:return .targetChanged
+            default:break
+            }
+        }
+        return .failed
+    }
+
     public func clearTagCache() {cacheRevision += 1;tagCache.removeAll()}
     public func invalidateDirectory(_ path:DirectoryPath) {
         cacheRevision += 1

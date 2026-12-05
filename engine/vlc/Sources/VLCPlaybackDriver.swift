@@ -819,6 +819,9 @@ struct VLCControlDiagnostics {
 
 /// Candidate-only adapter into the existing Vista state, frame, speed and source contracts.
 @MainActor final class VLCPlaybackDriver {
+    #if os(visionOS)
+    var displayRetirementWitness:DisplayRetirementWitness?
+    #endif
     private var engine:VLCAppEngine?
     private var active=true,sceneActive=true,ready=false,waiting=false
     private(set) var paused=false
@@ -2039,8 +2042,17 @@ struct VLCControlDiagnostics {
         do {if let drainPresentation{try await drainPresentation(false)}}
         catch {terminal=VLCPlaybackError.drain;terminalReason=Double(VLCPlaybackError.drain.rawValue)}
         // A renderer error does not leave source reads or native audio running.
-        do {if let engine{try await engine.close()}else{try await owner.closeAfterDrain()}}
-        catch {terminal=VLCPlaybackError.drain;terminalReason=Double(VLCPlaybackError.drain.rawValue)}
+        do {
+            if let engine{try await engine.close()}else{try await owner.closeAfterDrain()}
+    #if os(visionOS)
+            displayRetirementWitness?.closed(true)
+    #endif
+        } catch {
+    #if os(visionOS)
+            displayRetirementWitness?.closed(false)
+    #endif
+            terminal=VLCPlaybackError.drain;terminalReason=Double(VLCPlaybackError.drain.rawValue)
+        }
         emitControl(terminal==nil ? 7:8)
         if let completion=automaticRecovery.finish(now:ProcessInfo.processInfo.systemUptime) {
             emitRecovery(completion.terminal)

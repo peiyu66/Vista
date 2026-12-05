@@ -273,7 +273,7 @@ public struct DemoDirectoryProvider: DirectoryProvider {
     }
 }
 
-public struct FinderTag: Hashable, Sendable {
+public struct FinderTag: Codable, Hashable, Sendable {
     public let name:String
     public let color:Int
     public init(name:String,color:Int) {self.name=name;self.color=color}
@@ -288,9 +288,78 @@ public struct FinderTag: Hashable, Sendable {
         if li != ri {return namePrecedes(li,ri)}
         return namePrecedes(l,r)
     }
+    /// Preserve every visible name. When the same name carries different colors, prefer a
+    /// colored occurrence in the active directory (first in listing order for ties).
+    /// A previously read directory only contributes names missing from the current listing.
+    public static func additionSuggestions(current:[FinderTag], remembered:[FinderTag],
+                                           alreadyApplied:[FinderTag]) -> [FinderTag] {
+        let excluded=Set(alreadyApplied.map{FinderTagParser.nameKey($0.name)})
+        var selected=[String:FinderTag]()
+        for tag in current {
+            let key=FinderTagParser.nameKey(tag.name)
+            if !excluded.contains(key), selected[key] == nil || (selected[key]?.color == 0 && tag.color != 0) {
+                selected[key]=tag
+            }
+        }
+        for tag in remembered {
+            let key=FinderTagParser.nameKey(tag.name)
+            if !excluded.contains(key),selected[key] == nil {selected[key]=tag}
+        }
+        return selected.values.sorted {namePrecedes($0.name,$1.name)}
+    }
     public static let colorOrder=[6,7,5,2,4,3,1,0]
     public var rank:Int {Self.colorOrder.firstIndex(of:color) ?? 7}
 }
+/// The local candidate list is independent of Finder file metadata.
+public struct FinderTagHistory: Codable, Equatable, Sendable {
+    private var remembered: [String:FinderTag] = [:]
+    private var forgotten: Set<String> = []
+    public init() {}
+
+    @discardableResult public mutating func remember(_ tags:[FinderTag], explicitlyAdded:FinderTag?=nil)->Bool {
+        var changed=false
+        if let tag=explicitlyAdded {changed=forgotten.remove(FinderTagParser.nameKey(tag.name)) != nil}
+        for tag in tags {
+            let key=FinderTagParser.nameKey(tag.name)
+            guard !forgotten.contains(key) else {continue}
+            if remembered[key] == nil || (remembered[key]?.color == 0 && tag.color != 0) {
+                remembered[key]=tag;changed=true
+            }
+        }
+        return changed
+    }
+
+    public mutating func forget(_ tag:FinderTag) {
+        let key=FinderTagParser.nameKey(tag.name)
+        remembered.removeValue(forKey:key)
+        forgotten.insert(key)
+    }
+
+    public func suggestions(current:[FinderTag], excluding applied:[FinderTag])->[FinderTag] {
+        FinderTag.additionSuggestions(current:current.filter{!forgotten.contains(FinderTagParser.nameKey($0.name))},
+                                      remembered:Array(remembered.values),alreadyApplied:applied)
+    }
+}
+
+public struct FinderTagHistoryStore: Sendable {
+    public let directory:URL
+    public init(directory:URL) {self.directory=directory}
+    private func url(for source:UUID)->URL {directory.appendingPathComponent(source.uuidString+".json")}
+    public func load(for source:UUID)throws->FinderTagHistory {
+        do {return try JSONDecoder().decode(FinderTagHistory.self,from:Data(contentsOf:url(for:source)))}
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile {return FinderTagHistory()}
+    }
+    public func save(_ history:FinderTagHistory,for source:UUID)throws {
+        let data=try JSONEncoder().encode(history)
+        try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
+        #if os(visionOS) || os(iOS)
+        try data.write(to:url(for:source),options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+        #else
+        try data.write(to:url(for:source),options:.atomic)
+        #endif
+    }
+}
+
 public enum FinderTagState: Hashable, Sendable {
     case notLoaded, loading, loaded([FinderTag]), unavailable, unsupported, denied, invalid, failed
     public var colors:[Int] {
@@ -330,23 +399,95 @@ public enum FinderTagState: Hashable, Sendable {
 }
 public enum FinderTagParser {
     public static let limit=16_384
+    public static let maximumTags = 32
+    public static let maximumNameBytes = 512
+
+    public enum AdditionFailure: Error {case invalidName, invalidExistingTags, tooManyTags, tooLarge}
+    public enum Edit: Sendable {
+        case add(FinderTag), remove(FinderTag)
+        public var tag: FinderTag {
+            switch self {case .add(let tag),.remove(let tag):return tag}
+        }
+        public var shouldExist: Bool {if case .add=self {return true};return false}
+    }
+    public static func nameKey(_ name: String) -> String {
+        name.precomposedStringWithCanonicalMapping.lowercased()
+    }
+    public static func newTag(_ name: String) -> FinderTag? {
+        let trimmed = name.trimmingCharacters(in:.whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+        guard validName(trimmed) else {return nil}
+        return FinderTag(name:trimmed,color:0)
+    }
+    private static func validName(_ name: String) -> Bool {
+        !name.isEmpty && name.utf8.count <= maximumNameBytes
+            && !name.unicodeScalars.contains {
+                CharacterSet.controlCharacters.contains($0) && $0.value != 0x200D && $0.value != 0x200C
+            }
+    }
+
+    /// Retain the original plist entries verbatim (including their order and color encoding).
+    /// nil means the server confirmed that the stream does not exist; empty bytes are invalid.
+    public static func adding(_ tag: FinderTag, to existing: Data?) throws -> Data? {
+        try editing(.add(tag),in:existing)
+    }
+    public static func editing(_ edit: Edit, in existing: Data?) throws -> Data? {
+        let tag=edit.tag
+        guard validName(tag.name), (0...7).contains(tag.color) else {throw AdditionFailure.invalidName}
+        var raw = [String]()
+        var present=false
+        let key=nameKey(tag.name)
+        if let existing {
+            guard let decoded = decode(existing) else {throw AdditionFailure.invalidExistingTags}
+            raw = decoded.raw
+            present=decoded.tags.contains {nameKey($0.name)==key}
+        }
+        switch edit {
+        case .add:
+            guard !present else {return nil}
+            guard raw.count < maximumTags else {throw AdditionFailure.tooManyTags}
+            raw.append("\(tag.name)\n\(tag.color)")
+        case .remove:
+            guard present else {return nil}
+            raw.removeAll {value in
+                guard let name=value.split(separator:"\n",omittingEmptySubsequences:false).first else {return false}
+                return nameKey(String(name))==key
+            }
+        }
+        var data = try PropertyListSerialization.data(fromPropertyList:raw,format:.binary,options:0)
+        // Keep a shorter replacement at the old length using binary-plist fill bytes
+        // before the offset table. The object offsets stay intact; only the table moves.
+        if let existing, existing.count > data.count {
+            let padding=existing.count-data.count
+            let oldTable=data.suffix(8).reduce(UInt64(0)){($0<<8)|UInt64($1)}
+            guard oldTable>=8,oldTable<UInt64(data.count-32) else {throw AdditionFailure.invalidExistingTags}
+            data.insert(contentsOf:repeatElement(UInt8(0x0F),count:padding),at:Int(oldTable))
+            var newTable=(oldTable+UInt64(padding)).bigEndian
+            withUnsafeBytes(of:&newTable) {data.replaceSubrange((data.count-8)..<data.count,with:$0)}
+        }
+        guard data.count <= limit, decode(data)?.raw == raw else {throw AdditionFailure.tooLarge}
+        return data
+    }
+
     public static func parse(_ data:Data)->FinderTagState {
+        guard let decoded = decode(data) else {return .invalid}
+        return .loaded(decoded.tags)
+    }
+    private static func decode(_ data: Data) -> (raw: [String], tags: [FinderTag])? {
         // Bound binary-plist object table before Foundation decoding. XML is not accepted here.
-        guard data.count>=40,data.count<=limit,data.prefix(8)==Data("bplist00".utf8) else{return .invalid}
+        guard data.count>=40,data.count<=limit,data.prefix(8)==Data("bplist00".utf8) else{return nil}
         let trailer=data.suffix(32)
         let objects=trailer.dropFirst(8).prefix(8).reduce(UInt64(0)){($0<<8)|UInt64($1)}
-        guard objects>0,objects<=256 else{return .invalid}
-        guard let values=try? PropertyListSerialization.propertyList(from:data,options:[],format:nil) as? [String],values.count<=32 else{return .invalid}
+        guard objects>0,objects<=256 else{return nil}
+        guard let values=try? PropertyListSerialization.propertyList(from:data,options:[],format:nil) as? [String],values.count<=maximumTags else{return nil}
         var tags:[FinderTag]=[]
         for value in values {
             let parts=value.split(separator:"\n",omittingEmptySubsequences:false)
-            guard parts.count<=2,let name=parts.first,!name.isEmpty,name.utf8.count<=512 else{return .invalid}
+            guard parts.count<=2,let name=parts.first,validName(String(name)) else{return nil}
             let color:Int
-            if parts.count==2 {guard parts[1].count==1,let code=Int(parts[1]),(0...7).contains(code) else{return .invalid};color=code}else{color=0}
-            guard !name.unicodeScalars.contains(where:{CharacterSet.controlCharacters.contains($0) && $0.value != 0x200D && $0.value != 0x200C}) else{return .invalid}
+            if parts.count==2 {guard parts[1].count==1,let code=Int(parts[1]),(0...7).contains(code) else{return nil};color=code}else{color=0}
             let tag=FinderTag(name:String(name),color:color);if !tags.contains(tag){tags.append(tag)}
         }
-        return .loaded(tags)
+        return (values,tags)
     }
 }
 

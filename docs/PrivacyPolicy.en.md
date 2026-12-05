@@ -38,6 +38,10 @@ Official Vista support does not ask users to upload diagnostic logs. To report a
 
 GitHub Issues is an external, public reporting platform. Maintainers and other people can read the text, attachments, and public account information you choose to submit. Maintainers use reports to investigate and respond to problems. GitHub also processes account information, submitted content, and device and connection information under its [Privacy Statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement). Reporting an issue on GitHub therefore still involves data processing.
 
+## Finder tags and SMB deletion (1.0.1 and later)
+
+For compatible SMB sources, adding or removing a Finder tag writes to the specific file you selected. Vista remembers previously read suggestions and hidden suggestions on the device, separately per source. Hiding a suggestion does not modify files. Only after you enable the delete option and confirm deletion does Vista ask your configured SMB server to delete the selected video. These features do not add a developer-operated server or change what the developer collects.
+
 ## Managing your data
 
 You can edit sources, remove sources and their shortcuts, or reauthorize local folders in Vista. Removing an SMB source also removes its corresponding Keychain password; it does not delete videos from the server. Removing a source does not necessarily clear every per-video preference or diagnostic record.

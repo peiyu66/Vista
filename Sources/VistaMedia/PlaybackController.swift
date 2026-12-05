@@ -53,6 +53,7 @@ import VistaCore
     public func increaseSpeed() {changeSpeed(to:speedStatus.selected+PlaybackSpeedStatus.increment)}
     public func resetSpeed() {changeSpeed(to:1)}
     private func changeSpeed(to rate:Double) {
+
         guard isPlaying,!isPreparing else{return}
         #if VISTA_NATIVE_PLAYER_EXPERIMENT
         guard let nativeSession else{return}
@@ -97,6 +98,58 @@ import VistaCore
     #if VISTA_VLC_CANDIDATE
     @ObservationIgnored var vlcPresentationDrain:((Bool)async throws->Void)?
     #endif
+
+    #if os(visionOS)
+    @ObservationIgnored var displayRetirementMode=DisplayRetirementMode.selected
+    @ObservationIgnored var displayRetirementCapture:((Int64)->DisplayRetirementJob)?
+    @ObservationIgnored private var displayRetirementSourceRevision:Int64=0
+    @ObservationIgnored private var displayRetirementUpstream:(Int64,ObjectIdentifier?,DisplayRetirementJob)?
+
+    func captureDisplayRetirement()->[DisplayRetirementJob] {
+        guard displayRetirementMode != .baseline else{return []}
+        guard displayRetirementMode.cleansRenderer else{return []}
+        if let capture=displayRetirementCapture{return [capture(0)]}
+        let job=DisplayRetirementJob(request:0,component:1,incarnation:Int64(boundaryGeneration),
+            mode:displayRetirementMode)
+        job.resolve(.unavailable);return [job]
+    }
+    // Invoked after the original cancelPreparedSource()/stop(), never a second stop.
+    func awaitDisplayRetirement(_ rendererJobs:[DisplayRetirementJob],timeout:Duration = .seconds(5))async->DisplayRetirementJob.Outcome {
+        var jobs=rendererJobs
+        if displayRetirementMode.releasesUpstream {
+            let owner=generation,revision=displayRetirementSourceRevision,native=nativeSession.map{ObjectIdentifier($0)}
+            let job:DisplayRetirementJob
+            if let existing=displayRetirementUpstream,existing.0==revision,existing.1==native {job=existing.2}
+            else {
+                job=DisplayRetirementJob(request:0,component:2,incarnation:Int64(boundaryGeneration),
+                    mode:displayRetirementMode,timeout:timeout)
+                displayRetirementUpstream=(revision,native,job)
+                let playback=task,cleanup=preparedSourceCleanup
+                let witness=nativeSession?.displayRetirementWitness,hadNative=nativeSession != nil
+                job.run { [weak self] in
+                    await playback?.value
+                    if hadNative,witness?.confirmed != true{return witness?.state == .failed ? .failed:.unavailable}
+                    do {try await cleanup?.value}
+                    catch {return .failed}
+                    guard let self,self.generation==owner,self.displayRetirementSourceRevision==revision else{return .superseded}
+                    guard !job.expired else{return .timedOut}
+                    // The upstream implementations already close their decoder/reader.
+                    // Release only this stopped controller's remaining aliases.
+                    self.nativeSession=nil;self.source=nil;self.file=nil;self.task=nil
+                    return .completed
+                }
+            }
+            jobs.append(job)
+        }
+        var outcome=DisplayRetirementJob.Outcome.completed
+        for job in jobs {
+            let value=await job.wait()
+            if value != .completed {outcome=value}
+        }
+        return outcome
+    }
+
+    #endif
     @ObservationIgnored private var preparedRecoverySource:(any PlaybackRecoveryControlling)?
     @ObservationIgnored private var preparedSourceCleanup:Task<Void,any Error>?
     @ObservationIgnored private var playbackSceneActive=true
@@ -107,6 +160,7 @@ import VistaCore
         if let previous=preparedRecoverySource {
             let unchanged=next.map{(previous as AnyObject) === ($0 as AnyObject)} ?? false
             if !unchanged {
+
                 previous.cancelPlayback()
                 let pending=preparedSourceCleanup
                 // Cleanup is independent of the cancelled metadata/player task. Preserve an
@@ -114,11 +168,17 @@ import VistaCore
                 preparedSourceCleanup=Task {
                     let priorResult=await pending?.result
                     try await previous.awaitPlaybackCleanup()
+
                     try priorResult?.get()
                 }
             }
         }
+    #if os(visionOS)
+        let sameSource=preparedRecoverySource.map { previous in next.map{(previous as AnyObject) === ($0 as AnyObject)} ?? false } ?? (next == nil)
+        if !sameSource {displayRetirementSourceRevision+=1}
+    #endif
         preparedRecoverySource=next
+
         next?.setPlaybackSceneActive(playbackSceneActive)
     }
     /// New file factories and metadata reads must join cleanup, not merely the next play().
@@ -211,6 +271,7 @@ import VistaCore
     }
     public func seek(to requested: Double) {seek(to:requested,minimum:0)}
     private func seek(to requested:Double,minimum:Double) {
+
         guard requested.isFinite, let trackInfo else {
             recordBoundary(.discarded,fields:[.outcome:1]);return
         }
@@ -269,6 +330,7 @@ import VistaCore
     // Keep the zero-argument API bindable as a SwiftUI Button action.
     public func togglePause() { togglePause(userInitiated:true) }
     private func togglePause(userInitiated:Bool) {
+
         #if VISTA_NATIVE_PLAYER_EXPERIMENT
         if let nativeSession,isPlaying,!isPreparing {
             beginBoundary(.togglePause)
@@ -300,6 +362,7 @@ import VistaCore
         recordBoundary(.pauseReturned,fields:[.outcome:isPaused ? 5:0],context:pauseBoundary)
     }
     public func stop(discardTrackInfo:Bool=false) {
+
         #if VISTA_LOCAL_MKV_CANDIDATE
         mkvFatalState.reset()
         #endif
@@ -439,6 +502,7 @@ import VistaCore
         clearSeekPresentation()
         changedBoundaryGeneration(.launch)
         let boundaryOwner=boundaryGeneration
+
         speedStatus=PlaybackSpeedStatus();speedMessage=nil
         isPlaying=true;isPreparing=true;isPaused=startPaused;isBuffering=false;frame=nil;pixelFrame=nil
         position=0;message=VistaL10n.text("正在準備影片…");preparationText="";submittedSession=nil
@@ -448,9 +512,11 @@ import VistaCore
             await old?.value
             guard generation==id,!Task.isCancelled else{return}
             let session=NativePlaybackSession();nativeSession=session
+
             session.onSeekSourceEpoch = { [weak self] epoch in
                 guard let self,self.generation==id else{return}
                 self.invalidateSeekSource(epoch:epoch)
+
             }
             #if VISTA_VLC_CANDIDATE
             session.clearVLCPresentation = { [weak self] in
@@ -478,7 +544,9 @@ import VistaCore
                     let flow=PlaybackFlowTrace.begin(.controller,parent:next.flow);defer{PlaybackFlowTrace.end(flow,.controller)}
                     guard let self else{return}
                     self.observePixelBoundary(next,owner:boundaryOwner,current:self.generation==id)
+
                     guard self.generation==id,self.acceptSeekFrame(from:session) else{return}
+
                     if self.isPreparing {self.markPreparation(VistaL10n.text("首幀交付"))}
                     self.diagnosticsText=session.diagnosticsText
                     PlaybackFlowTrace.mark(.property,parent:next.flow,a:Int64(bitPattern:PlaybackBoundaryIdentity.session(id)));self.pixelFrame=next;self.position=next.time;self.isPreparing=false;self.isSeeking=false

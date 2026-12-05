@@ -173,7 +173,7 @@ struct PlaybackView: View {
             guard !Task.isCancelled else{return}
             pixelPreview=image
         }
-        .onAppear { vr.settings = VRSettings(); vr.message = nil; vr.calibration.resetForNewFile() }
+        .onAppear { vr.settings = VRSettings(); vr.message = nil }
         .onDisappear {
             scrubInteraction.cancel();isScrubbing=false
             advanceTask?.cancel(); vr.openRequest = nil
@@ -191,6 +191,7 @@ struct PlaybackView: View {
             guard !Task.isCancelled else{return}
             cancelPreparedSource()
             let owner=UUID();preparationID=owner
+
             let currentSelection=playingSelection
             preferencesReady = false;vr.canClearFormat=false
             formatChoice = VRFormatChoice();formatChoice.filename=playingSelection.file.name; rememberedFormat = nil
@@ -228,7 +229,7 @@ struct PlaybackView: View {
                     let saved = try VRPreferenceStore.local.get().loadDimensions(source: preferenceSource, file: file, revision: result.revision)
                     rememberedFormat = saved
                     formatChoice.manualDimensions = saved
-                    vr.settings = formatChoice.format.settings
+                    vr.settings = formatChoice.format.applying(to:vr.settings)
                     preferenceMessage = nil
                 } catch { preferenceMessage = VistaL10n.text("無法讀取已存格式；仍可手動設定。") }
                 preferencesReady = true;vr.canClearFormat=rememberedFormat != nil
@@ -236,7 +237,8 @@ struct PlaybackView: View {
                 try Task.checkCancellation()
                 guard preparationID==owner else{throw CancellationError()}
                 formatChoice.metadata = metadata
-                vr.settings = formatChoice.format.settings;appliedSettings=vr.settings
+                vr.settings = formatChoice.format.applying(to:vr.settings);appliedSettings=vr.settings
+
                 if autoplayReplacement {finishReplacementPreparation()}
                 else if replayAfterPreparation {
                     replayAfterPreparation=false;vr.advancing=false
@@ -255,6 +257,7 @@ struct PlaybackView: View {
                     cancelPreparedSource()
                     let cleanupFailed=(error as? PlaybackController.PreparationFailure) == .sourceCleanup
                     player.persistDiagnostics(event:.failed,rendererValues:[.failureKind:1])
+
                     inspectionFailed = true; preferencesReady = true; formatChoice.metadata = .unavailable
                     preferenceMessage = VistaL10n.text("無法確認檔案；本次格式不會保存。")
                     autoplayReplacement = false;replayAfterPreparation=false
@@ -323,6 +326,7 @@ struct PlaybackView: View {
         if formatChoice.confirmed { startPlayback() }
     }
     private func advanceToAdjacent(backward:Bool) {
+
         guard vr.active, !vr.stopping, !vr.advancing else { return }
         vr.beginControllerNavigation()
         vr.advancing = true; vr.message = nil; vr.holdControls()
@@ -332,17 +336,37 @@ struct PlaybackView: View {
                 let next = try await (backward ? previousFile(previous) : nextFile(previous))
                 guard !Task.isCancelled, vr.active, !vr.stopping else { return }
                 guard let next else {
+
                     vr.advancing = false
                     if backward { vr.canGoBack = false } else { vr.canAdvance = false }
                     vr.endControllerNavigation()
                     return
                 }
+
+    #if os(visionOS)
+                let retire = !backward && next.id != previous.id && player.displayRetirementMode != .baseline
+                let retireJobs=retire ? player.captureDisplayRetirement():[]
+    #endif
+                vr.calibration.retainCenterForAdjacentFile()
                 cancelPreparedSource();player.stop(discardTrackInfo:true)
+    #if os(visionOS)
+                if retire {
+                    let stoppedOwner=player.playbackGeneration
+                    let outcome=await player.awaitDisplayRetirement(retireJobs)
+                    guard !Task.isCancelled,vr.active,!vr.stopping,player.playbackGeneration==stoppedOwner else{return}
+                    guard outcome == .completed else {
+                        vr.advancing=false;vr.endControllerNavigation(showError:true)
+                        vr.message=VistaL10n.text("無法完成播放清理，請停止返回檔案列表。")
+                        return
+                    }
+                }
+    #endif
                 autoplayReplacement = true;replayAfterPreparation=false
-                vr.calibration.resetForNewFile();vr.calibrationRequest += 1
                 replacement = next
+
             } catch {
                 guard !Task.isCancelled, vr.active, !vr.stopping else { return }
+
                 vr.advancing = false; vr.endControllerNavigation(showError:true);vr.message = VistaL10n.text("無法切換影片，請稍後重試。")
             }
         }
@@ -357,6 +381,10 @@ struct PlaybackView: View {
         guard !vr.active, !vr.opening, preparing || testPattern || formatChoice.confirmed else { return }
         let request = UUID(); vr.openRequest = request
         vr.opening = true; vr.message = nil
+        // A newly opened immersive space belongs to a fresh browser entry.
+        // In-player navigation stays in the existing space and never uses this path.
+        vr.calibration.resetForNewFile()
+        vr.settings=VRFormat(vr.settings).settings
         if testPattern { player.stop(); vr.onStop = nil }
         else { configureImmersiveCallbacks() }
         vr.player = player; vr.testPattern = testPattern
@@ -375,6 +403,7 @@ struct PlaybackView: View {
         vr.opening = false
     }
     private func cancelPreparedSource() {
+
         preparationID=UUID()
         (preparedSource as? any PlaybackRecoveryControlling)?.cancelPlayback()
         player.bindPreparedSource(nil)
