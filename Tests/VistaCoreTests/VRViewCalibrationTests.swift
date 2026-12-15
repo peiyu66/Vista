@@ -543,6 +543,24 @@ struct ControllerContinuityTests {
 }
 
 @MainActor struct VRIndependentResetTests {
+    @Test func controllerEntryAndResetUseOnePoseInsteadOfMixingAnchors() throws {
+        let stale=pose(yaw:-0.8,pitch:.pi/3,position:[1,1.65,2])
+        let seated=pose(yaw:0.5,position:[-2,1.18,-1])
+        let initial=try #require(VRControllerReference.initialOrResetPlacement(calibrated:seated,sceneEntry:stale))
+        let reset=try #require(VRControllerReference.initialOrResetPlacement(calibrated:seated,sceneEntry:nil))
+        #expect(initial.target==reset.target)
+        #expect(initial.reference.resetTestMatrix==reset.reference.resetTestMatrix)
+        #expect(initial.viewer==seated.position)
+        #expect(!initial.thresholdTriggered)
+        #expect(abs(initial.target.y-seated.position.y+0.05)<0.001)
+        #expect(abs(simd_length(initial.target-seated.position)-1.09)<0.03)
+
+        let legacyFallback=try #require(VRControllerReference.placement(entry:stale,horizontal:simd_quatf(angle:0,axis:[0,1,0])))
+        let fallback=try #require(VRControllerReference.initialOrResetPlacement(calibrated:nil,sceneEntry:stale))
+        #expect(fallback.reference.resetTestMatrix==legacyFallback.reference.resetTestMatrix)
+        #expect(VRControllerReference.initialOrResetPlacement(calibrated:nil,sceneEntry:nil)==nil)
+    }
+
     @Test func videoRecenterAfterInitialFailureDoesNotInitializeController() async {
         let c=VRViewCalibration()
         #expect(!(await c.capture(using:PoseSource(nil))))
@@ -574,3 +592,37 @@ struct ControllerContinuityTests {
 }
 
 private extension VRInitialPose {var resetTestMatrix:simd_float4x4 {var m=simd_float4x4(orientation);m.columns.3=SIMD4(position,1);return m}}
+
+@Test func controllerAppliesReadyPoseAfterFallbackEvenWhenVideoReplacesItsGeneration() {
+    var application=VRControllerPoseApplication()
+    #expect(!application.needsCalibration(2,hasPose:false))
+    // A fallback was shown; changing video ownership does not consume a pose.
+    #expect(application.needsCalibration(3,hasPose:true))
+    application.didApply(3)
+    #expect(!application.needsCalibration(3,hasPose:true))
+    #expect(application.needsCalibration(4,hasPose:true))
+    application.didApply(4)
+    #expect(!application.needsCalibration(4,hasPose:true))
+}
+
+@Test func entryPoseStabilityDiscardsTheTransientLowOrigin() {
+    var gate=VRInitialPoseStability()
+    let low=SIMD3<Float>(0,-0.09,0),seated=SIMD3<Float>(0,1.13,0)
+    func submit(_ position:SIMD3<Float>,_ time:Double)->Bool {gate.accepts(position:position,at:time)}
+    for t in [0.0,0.08,0.16,0.24,0.32,0.40] { #expect(!submit(low,t)) }
+    #expect(!submit(seated,0.44))
+    #expect(!submit(seated,0.52))
+    #expect(submit(seated,0.60))
+}
+
+@Test func untrackedBreaksEntryStabilityWithoutUsingAnAbsoluteHeightFloor() {
+    var gate=VRInitialPoseStability()
+    let reclined=SIMD3<Float>(0,-0.09,0)
+    func submit(_ time:Double)->Bool {gate.accepts(position:reclined,at:time)}
+    #expect(!submit(0))
+    #expect(!submit(0.2))
+    gate.invalidateWindow()
+    #expect(!submit(0.8))
+    #expect(!submit(0.87))
+    #expect(submit(0.96))
+}

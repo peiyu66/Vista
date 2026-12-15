@@ -31,6 +31,28 @@ public struct VRInitialPose: Sendable {
             * simd_quatf(angle: radians(roll), axis: [0,0,1])
     }
 }
+/// One-shot entry capture only. The first tracked anchor may still move when
+/// the immersive scene establishes its origin. No floor-height assumption.
+public struct VRInitialPoseStability: Sendable {
+    private var firstTracked:Double?
+    private var window:(time:Double,position:SIMD3<Float>,count:Int)?
+    public init() {}
+    public mutating func invalidateWindow() {window=nil}
+    public mutating func accepts(position:SIMD3<Float>,at time:Double)->Bool {
+        guard time.isFinite,position.x.isFinite,position.y.isFinite,position.z.isFinite else {
+            invalidateWindow();return false
+        }
+        if firstTracked == nil {firstTracked=time}
+        guard let firstTracked,let sample=window,time>=sample.time,
+              simd_distance_squared(position,sample.position)<=0.12*0.12 else {
+            window=(time,position,1);return false
+        }
+        window=(sample.time,sample.position,sample.count+1)
+        // Allow origin establishment and then require a run of close readings.
+        return time-firstTracked>=0.50 && time-sample.time>=0.15 && sample.count>=2
+    }
+}
+
 /// Anonymous low-frequency stages. No world pose, gaze point, or frame contents.
 public enum VRRecenterPhase:Int,Sendable {
     case recognizer=1,resolved,gates,requested,captureBegin,providerBegin,runBegin,runEnd,providerEnd,captureEnd,offsetsCleared,placementApplied,moveCleanup,recognizerCancelled,backgroundActionReturned,targetSnapshot,rotationSnapshot,sampleTiming,rotationTerminated
@@ -82,6 +104,10 @@ public enum VRInitialViewCompensation {
     /// Independent controller basis: initial load or an explicitly accepted fresh controller reset.
     public private(set) var controllerPose: VRInitialPose?
     public private(set) var controllerRevision = 0
+    public var isInitialControllerCapture:Bool {controllerPose==nil && requestedTrace==nil}
+    public var awaitsInitialControllerPose:Bool {
+        isInitialControllerCapture && (status == .idle || status == .capturing)
+    }
     public var initialControllerTiltDegrees: Float {controllerPose.map(VRControllerTiltTrial.degrees(for:)) ?? 0}
     public var initialControllerYawDegrees: Float {controllerPose.map {VRControllerSideYaw.referenceYaw($0.orientation)} ?? 0}
     /// Production reset samples must have a recent, valid host query interval. Sensor age is unavailable.
@@ -587,6 +613,16 @@ public enum VRControllerReference {
         public let viewer,originalTarget,target:SIMD3<Float>
         public let headForwardY:Float,thresholdTriggered:Bool,originalHeightOffset:Float
     }
+    /// Calibrated entry and explicit reset use one sample for translation,
+    /// height and heading, never a mix with the earlier scene anchor.
+    /// With no calibrated sample, keep the existing scene-anchor fallback.
+    public static func initialOrResetPlacement(calibrated:VRInitialPose?,sceneEntry:VRInitialPose?)->Placement? {
+        if let calibrated {
+            return placement(entry:calibrated,vertical:calibrated,horizontal:calibrated.orientation)
+        }
+        guard let sceneEntry else{return nil}
+        return placement(entry:sceneEntry,horizontal:simd_quatf(angle:0,axis:[0,1,0]))
+    }
     public static func placement(entry:VRInitialPose,vertical:VRInitialPose?=nil,horizontal:simd_quatf?=nil)->Placement? {
         let rawHeading=horizontal ?? entry.orientation
         let length=simd_length_squared(rawHeading.vector)
@@ -627,6 +663,16 @@ public enum VRControllerReference {
     public static func pose(entry:VRInitialPose,vertical:VRInitialPose?=nil,horizontal:simd_quatf?=nil)->VRInitialPose? {
         placement(entry:entry,vertical:vertical,horizontal:horizontal)?.reference
     }
+}
+
+/// The controller owns its applied calibration separately from a video open/seek generation.
+public struct VRControllerPoseApplication {
+    private var applied:Int?
+    public init() {}
+    public func needsCalibration(_ revision:Int,hasPose:Bool)->Bool {
+        hasPose && applied != revision
+    }
+    public mutating func didApply(_ revision:Int) {applied=revision}
 }
 
 /// Re-express an existing controller transform without moving it in scene coordinates.

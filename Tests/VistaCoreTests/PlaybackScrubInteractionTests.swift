@@ -73,3 +73,45 @@ struct PlaybackScrubInteractionTests {
         #expect(!edit.isActive && edit.finish(owner: owner) == nil)
     }
 }
+
+extension PlaybackScrubInteractionTests {
+    @Test func syncIndexPicksNearestUsesEarlierOnTieAndClamps() throws {
+        let index=try #require(PlaybackSyncIndex(times:[30,.nan,-1,10,20,20,40,.infinity],duration:40))
+        #expect(index.nearest(-100)==10)
+        #expect(index.nearest(15)==10)
+        #expect(index.nearest(15.000001)==20)
+        #expect(index.nearest(100)==30)
+        #expect(index.nearest(.nan)==nil)
+        #expect(PlaybackSyncIndex(times:[.infinity,40],duration:40)==nil)
+    }
+    @Test func fastDragShowsAndCommitsSameTimestamp() throws {
+        let owner=UUID(),index=try #require(PlaybackSyncIndex(times:[1686.2175,1691.2225],duration:1750))
+        var edit=PlaybackScrubInteraction()
+        edit.update(1689,owner:owner,initialPosition:1623,syncIndex:index)
+        edit.begin(owner:owner,position:1623)
+        #expect(edit.position==1691.2225)
+        let committed=edit.finishSelection(owner:owner)
+        let selection=try #require(committed)
+        #expect(selection.isFast)
+        #expect(selection.position==1691.2225)
+        let remaining=edit.finishSelection(owner:owner)
+        #expect(remaining==nil)
+    }
+    @Test func indexAvailabilityDoesNotChangeAnOngoingPreciseDrag() throws {
+        let owner=UUID(),index=try #require(PlaybackSyncIndex(times:[10,20],duration:40))
+        var edit=PlaybackScrubInteraction()
+        edit.begin(owner:owner,position:12)
+        edit.update(19,owner:owner,initialPosition:12,syncIndex:index)
+        let committed=edit.finishSelection(owner:owner)
+        let selection=try #require(committed)
+        #expect(!selection.isFast)
+        #expect(selection.position==19)
+    }
+    @Test func touchingFastSliderWithoutMovingDoesNotSubmit() throws {
+        let owner=UUID(),index=try #require(PlaybackSyncIndex(times:[10,20],duration:40))
+        var edit=PlaybackScrubInteraction()
+        edit.update(12,owner:owner,initialPosition:12,syncIndex:index)
+        let remaining=edit.finishSelection(owner:owner)
+        #expect(remaining==nil)
+    }
+}

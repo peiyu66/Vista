@@ -47,6 +47,7 @@ struct SerializedSeekGate: Sendable {
     private(set) var suppressed = false
     private(set) var blocked = false
     private(set) var stopped = false
+    private var retriedRejectedManual: UInt64?
     let policy: SeekPolicy
 
     mutating func request(_ target: Int64) -> (request: Request, replaced: Request?)? {
@@ -92,6 +93,14 @@ struct SerializedSeekGate: Sendable {
     mutating func supersedeRecovery(nonce: UInt64) -> Bool {
         guard !stopped, !blocked, active?.nonce == nonce, pending != nil else { return false }
         active=nil; suppressed=true; return true
+    }
+    /// The first manual command explicitly failed before native acceptance.
+    /// Do not replace a newer request or clear a blocked/stopped gate.
+    mutating func retargetRejectedManual(nonce: UInt64, targetUS: Int64) -> Bool {
+        guard pending == nil,retriedRejectedManual != nonce,
+              retargetRecovery(nonce:nonce,targetUS:targetUS) else{return false}
+        retriedRejectedManual=nonce
+        return true
     }
     mutating func retargetRecovery(nonce: UInt64, targetUS: Int64) -> Bool {
         guard !stopped, !blocked, active?.nonce == nonce, policy.acceptsTarget(targetUS) else { return false }

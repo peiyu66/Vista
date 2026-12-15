@@ -305,6 +305,9 @@ struct SeekChunkSizing {
     private var rangeDiagnostics = PlaybackBridgeDiagnostics()
     #if DEBUG || VISTA_DIAGNOSTICS
     var seekDiagnostics:MP4SeekDiagnostics?
+    #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+    var latencyProbe:SeekLatency258?
+    #endif
     #endif
     func rangeDiagnosticSnapshot() -> PlaybackBridgeDiagnostics.Snapshot { rangeDiagnostics.snapshot(session: diagnosticSession) }
     private let trace:ReadCancellationTrace?
@@ -341,12 +344,22 @@ struct SeekChunkSizing {
     private func load(_ request: AVAssetResourceLoadingRequest) -> Bool {
         guard !stopped, tasks.count < 8 else { if !stopped {onReadFailure?()};request.finishLoading(with: PlaybackFailure.readFailed); return true }
         let id = ObjectIdentifier(request)
+        #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+        let admittedProbe=request.dataRequest==nil ? nil:latencyProbe
+        admittedProbe?.mark(.firstDemand)
+        #endif
         diagnosticRequest &+= 1; let requestID = diagnosticRequest
+        #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+        admittedProbe?.demand(requestID,active:true)
+        #endif
         rangeDiagnostics.accepted(requestID, now: ProcessInfo.processInfo.systemUptime)
         let traceID=trace?.begin()
         traceIDs[id]=traceID
         tasks[id] = Task {
             defer {
+                #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+                admittedProbe?.demand(requestID,active:false)
+                #endif
                 rangeDiagnostics.ended(requestID, cancelled: Task.isCancelled || stopped || request.isCancelled, now: ProcessInfo.processInfo.systemUptime)
                 tasks[id] = nil;traceIDs[id]=nil;if let traceID {trace?.finish(traceID)}
             }
@@ -400,6 +413,11 @@ struct SeekChunkSizing {
                         let anonymousID=onAnonymousBegin?()
                         #endif
                         do {
+                            #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+                            let sourceStarted=ProcessInfo.processInfo.systemUptime
+                            admittedProbe?.beginRead(at:sourceStarted)
+                            defer {admittedProbe?.endRead(started:sourceStarted)}
+                            #endif
                             #if DEBUG || VISTA_DIAGNOSTICS
                             data=try await MP4SeekDiagnosticContext.$trace.withValue(seekTrace) {
                                 try await PlaybackReadDiagnosticContext.$correlation.withValue(correlation) { try await source.read(file,range:range) }
@@ -428,6 +446,9 @@ struct SeekChunkSizing {
                         guard !stopped,!request.isCancelled else{throw CancellationError()}
                         guard data.count == Int(range.upperBound - range.lowerBound) else { throw PlaybackFailure.readFailed }
                         dataRequest.respond(with: data)
+                        #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+                        admittedProbe?.response(bytes:data.count)
+                        #endif
                         #if DEBUG || VISTA_DIAGNOSTICS
                         seekResponded=true
                         (seekDiagnostics ?? seekTrace)?.record(.bridgeResponded,fields:[.bytes:Double(data.count)],correlation:correlation)

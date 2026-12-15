@@ -26,7 +26,82 @@ import VistaCore
     public private(set) var isBuffering = false
     public private(set) var speedStatus=PlaybackSpeedStatus()
     public private(set) var speedMessage:String?
+    public private(set) var activeSyncIndex:PlaybackSyncIndex?
+    @ObservationIgnored private var quickSeekTask:Task<Void,Never>?
+    @ObservationIgnored private var quickSeekAttempted=false
+    @ObservationIgnored private var quickSeekRequest:UUID?
+    @ObservationIgnored private var indexSourceEpoch:UInt64?
+    public var scrubIndexDiagnosticState:Int {
+        #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+        if activeSyncIndex != nil {return 3}
+        let ext=file?.components.last.map{($0 as NSString).pathExtension.lowercased()}
+        guard let ext,["mp4","m4v","mov","mkv"].contains(ext) else{return 0}
+        return quickSeekAttempted && quickSeekTask==nil ? 2:1
+        #else
+        return 0
+        #endif
+    }
+    #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+    @ObservationIgnored private var latency:SeekLatency258?
+    @ObservationIgnored private var latencyDeadline:Task<Void,Never>?
+    @ObservationIgnored private var latencyFrameSession:UUID?
+    @ObservationIgnored private var latencyTargetObserved=false
+    private func closeLatency(_ reason:SeekLatency258.End) {
+        latency?.finish(reason);latency=nil;latencyFrameSession=nil;latencyTargetObserved=false
+        latencyDeadline?.cancel();latencyDeadline=nil
+    }
+    private func observeLatencyFrame(_ frame:DecodedVideoFrame,target:Double) {
+        guard let latency,!latencyTargetObserved else{return}
+        if latencyFrameSession==nil {
+            latencyFrameSession=frame.session
+            latency.mark(.firstFrame,value:frame.time)
+        }
+        // A fresh generation can report an old or inaccurate PTS. Keep those
+        // separate from qualification, and never count them as on-target.
+        if abs(frame.time-target)<=0.25 {
+            latencyTargetObserved=true
+            latency.mark(.targetFrame,value:frame.time)
+        }
+        if latency.hasFrameAndRenderer() {closeLatency(.observed)}
+    }
+    @ObservationIgnored private var latencyTarget:Double=0
+    #endif
+    private func resetQuickSeek() {
+        quickSeekTask?.cancel();quickSeekTask=nil;quickSeekRequest=nil;indexSourceEpoch=nil
+        activeSyncIndex=nil;quickSeekAttempted=false
+    }
+    /// Background metadata only, after initial playback delivers a frame.
+    /// Not a gate on opening the video or an in-progress gesture.
+    private func prepareQuickSeekIfNeeded() {
+        #if VISTA_NATIVE_PLAYER_EXPERIMENT
+        guard !quickSeekAttempted,playbackSceneActive,!isBuffering,isPlaying,
+              let nativeSession,let duration=trackInfo?.duration,let source,let file,
+              let name=file.components.last else{return}
+        let ext=(name as NSString).pathExtension.lowercased()
+        guard ["mp4","m4v","mov","mkv"].contains(ext) else{return}
+        let request=UUID(),owner=generation,epoch=nativeSession.seekSourceEpoch
+        quickSeekAttempted=true;quickSeekRequest=request;indexSourceEpoch=epoch
+        quickSeekTask=Task(priority:.utility) { [weak self, weak nativeSession] in
+            let work=Task.detached(priority:.utility) {
+                if ext=="mkv" {return try? await MKVSyncIndexReader.read(file,source:source,duration:duration)}
+                return try? await MP4SyncIndexReader.read(file,source:source,duration:duration)
+            }
+            let index=await withTaskCancellationHandler(operation:{await work.value},onCancel:{work.cancel()})
+            guard let self,let nativeSession,!Task.isCancelled,self.generation==owner,
+                  self.quickSeekRequest==request else{return}
+            guard nativeSession.seekSourceEpoch==epoch else {self.resetQuickSeek();return}
+            self.quickSeekTask=nil;self.quickSeekRequest=nil;self.activeSyncIndex=index
+        }
+        #endif
+    }
     // UI intent is never a decoded timestamp or an automatic-speed clock input.
+    private var exactMP4FrameTarget:Double?
+    @ObservationIgnored private var exactMP4FrameDeadline:Task<Void,Never>?
+    private func clearExactMP4FrameGuard() {
+        exactMP4FrameDeadline?.cancel()
+        exactMP4FrameDeadline=nil
+        exactMP4FrameTarget=nil
+    }
     private var pendingSeekTarget:Double?
     private var pendingSeekID:UUID?
     private var seekFrameOwner:UUID?
@@ -34,15 +109,25 @@ import VistaCore
     public var progressPosition:Double {pendingSeekTarget ?? position}
     public var canRetargetPendingSeek:Bool {isPlaying && pendingSeekID != nil}
     private func clearSeekPresentation() {
+        #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+        closeLatency(.stopped)
+        #endif
+        clearExactMP4FrameGuard()
         pendingSeekID=nil;pendingSeekTarget=nil;seekFrameOwner=nil;pendingSeekSourceEpoch=nil
     }
     /// A completion only acknowledges transport. The first owned frame releases preview.
-    private func acceptSeekFrame(from session:NativePlaybackSession)->Bool {
+    private func acceptSeekFrame(_ next:DecodedVideoFrame,from session:NativePlaybackSession)->Bool {
         guard seekFrameOwner == nil || session.presentedSeekID == seekFrameOwner else{return false}
+        #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+        observeLatencyFrame(next,target:latencyTarget)
+        #endif
+        guard PlaybackSeekFrameGate.accepts(next.time,exactTarget:exactMP4FrameTarget) else{return false}
+        clearExactMP4FrameGuard()
         pendingSeekID=nil;pendingSeekTarget=nil;pendingSeekSourceEpoch=nil
         return true
     }
     private func invalidateSeekSource(epoch:UInt64?) {
+        if let indexSourceEpoch,let epoch,indexSourceEpoch != epoch {resetQuickSeek()}
         guard pendingSeekID != nil,let before=pendingSeekSourceEpoch,let epoch,epoch != before else{return}
         clearSeekPresentation();isPreparing=false;isSeeking=false
         message=VistaL10n.text("來源已更新，請重新跳轉。")
@@ -67,6 +152,13 @@ import VistaCore
     public func markRendererSubmitted(session:UUID,enqueuedAt:Double?=nil) {
         guard !isPreparing,isPlaying,pixelFrame?.session==session,submittedSession != session else{return}
         submittedSession=session
+        #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+        if latencyFrameSession==session,let latency {
+            // This is an enqueue/notification, not a physical display timestamp.
+            latency.mark(.renderer)
+            if latency.hasFrameAndRenderer() {closeLatency(.observed)}
+        }
+        #endif
         if let enqueuedAt,enqueuedAt>=preparationStart {
             preparationMarks.append(String(format:"renderer enqueue %.0f ms",(enqueuedAt-preparationStart)*1000))
         }
@@ -190,6 +282,7 @@ import VistaCore
     }
     public func setPlaybackSceneActive(_ active:Bool) {
         playbackSceneActive=active
+        if !active,quickSeekTask != nil {resetQuickSeek()}
         preparedRecoverySource?.setPlaybackSceneActive(active)
         nativeSession?.setPlaybackSceneActive(active)
     }
@@ -263,6 +356,7 @@ import VistaCore
         PlaybackLogStore.shared.enqueue(PlaybackLogRecord(event:event,values:v))
     }
     public func play(file: MediaFile, source: any MediaByteSource, sourceKind:PlaybackSourceKind = .unknown) {
+        resetQuickSeek()
         bindPreparedSource(source)
         self.sourceKind=sourceKind
         self.file = file; self.source = source
@@ -270,7 +364,15 @@ import VistaCore
         launch(at: 0, paused: false)
     }
     public func seek(to requested: Double) {seek(to:requested,minimum:0)}
-    private func seek(to requested:Double,minimum:Double) {
+    public func seek(from selection:PlaybackScrubInteraction.Selection) {
+        let index=activeSyncIndex
+        if selection.isFast {
+            guard index?.nearest(selection.position)==selection.position else{return}
+        }
+        let indexedTime=selection.isFast ? index?.exactTime(at:selection.position):nil
+        seek(to:selection.position,minimum:0,exactSync:selection.isFast,indexedTime:indexedTime,scrub:selection)
+    }
+    private func seek(to requested:Double,minimum:Double,exactSync:Bool=false,indexedTime:PlaybackSyncTime?=nil,scrub:PlaybackScrubInteraction.Selection?=nil) {
 
         guard requested.isFinite, let trackInfo else {
             recordBoundary(.discarded,fields:[.outcome:1]);return
@@ -295,19 +397,63 @@ import VistaCore
             let requestID=UUID()
             pendingSeekID=requestID;pendingSeekTarget=target;seekFrameOwner=requestID
             pendingSeekSourceEpoch=nativeSession.seekSourceEpoch
+            clearExactMP4FrameGuard()
+            if exactSync, ["mp4","m4v","mov"].contains(file?.components.last.map({($0 as NSString).pathExtension.lowercased()}) ?? "") {
+                exactMP4FrameTarget=target
+                exactMP4FrameDeadline=Task { [weak self] in
+                    do {try await Task.sleep(for:.seconds(8))}catch{return}
+                    guard let self,self.pendingSeekID==requestID else{return}
+                    // End the transition without claiming a successful landing. A later
+                    // frame from this request may resume ordinary playback; never replay a seek.
+                    self.clearExactMP4FrameGuard()
+                    self.pendingSeekID=nil;self.pendingSeekTarget=nil;self.pendingSeekSourceEpoch=nil
+                    self.isPreparing=false;self.isSeeking=false
+                    self.message=VistaL10n.text("尚未取得定位畫面，可重新拖曳。")
+                }
+            }
+            #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+            closeLatency(.superseded)
+            if let scrub {
+                let ext=file?.components.last.map{($0 as NSString).pathExtension.lowercased()}
+                let container=["mp4":1,"m4v":2,"mov":3,"mkv":4][ext ?? ""] ?? 0
+                let sample=SeekLatency258(start:scrub.releaseUptime,raw:scrub.rawPosition,target:target,
+                    indexState:scrub.indexState,snap:scrub.isFast,source:sourceKind == .local ? 1:sourceKind == .smb ? 2:0,
+                    container:container,paused:isPaused)
+                latency=sample;latencyTarget=target
+                latencyDeadline=Task { [weak self,weak sample] in
+                    do {try await Task.sleep(for:.seconds(8))}catch{return}
+                    guard let self,let sample,self.latency === sample else{return}
+                    self.closeLatency(.deadline)
+                }
+            }
+            #endif
+            let mkvFallback:Double? = exactSync && file?.components.last.map({($0 as NSString).pathExtension.lowercased()})=="mkv" ? scrub?.rawPosition:nil
             let seekOwner=generation
             let seekBoundaryOwner=boundaryGeneration
             Task { [weak self] in
                 // A newer drag can arrive before this task has even entered the transport.
                 guard let self,self.generation==seekOwner,self.pendingSeekID==requestID else{return}
                 do {
-                    try await nativeSession.seek(to:target,maximumBackward:min(1,max(0,target-minimum)),presentationID:requestID)
+                    #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+                    nativeSession.nextLatencyProbe=self.latency
+                    #endif
+                    try await nativeSession.seek(to:target,maximumBackward:exactSync ? 0:min(1,max(0,target-minimum)),presentationID:requestID,indexedTime:target==requested ? indexedTime:nil,ordinaryFallback:mkvFallback,onFallback:{ [weak self] accepted in
+                        guard let self,self.generation==seekOwner,self.pendingSeekID==requestID else{return}
+                        self.pendingSeekTarget=accepted
+                        #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+                        self.latencyTarget=accepted
+                        self.latency?.recordOrdinaryFallback(accepted)
+                        #endif
+                    })
                     let current=self.generation==seekOwner && self.seekFrameOwner==requestID
                     self.recordBoundary(current ? .submitReturned:.discarded,
                         fields:[.cause:Double(BoundaryCause.seek.rawValue),.request:Double(seekBoundaryOwner),
                             .outcome:current ? 0:3],context:seekBoundary)
                 } catch {
                     guard self.generation==seekOwner,self.pendingSeekID==requestID else{return}
+                    #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+                    self.closeLatency(error is CancellationError ? .superseded:.failed)
+                    #endif
                     self.clearSeekPresentation()
                     self.isPreparing=false;self.isSeeking=false
                     // Keep the last confirmed frame position; never claim the requested target.
@@ -362,6 +508,7 @@ import VistaCore
         recordBoundary(.pauseReturned,fields:[.outcome:isPaused ? 5:0],context:pauseBoundary)
     }
     public func stop(discardTrackInfo:Bool=false) {
+        resetQuickSeek()
 
         #if VISTA_LOCAL_MKV_CANDIDATE
         mkvFatalState.reset()
@@ -545,12 +692,13 @@ import VistaCore
                     guard let self else{return}
                     self.observePixelBoundary(next,owner:boundaryOwner,current:self.generation==id)
 
-                    guard self.generation==id,self.acceptSeekFrame(from:session) else{return}
+                    guard self.generation==id,self.acceptSeekFrame(next,from:session) else{return}
 
                     if self.isPreparing {self.markPreparation(VistaL10n.text("首幀交付"))}
                     self.diagnosticsText=session.diagnosticsText
                     PlaybackFlowTrace.mark(.property,parent:next.flow,a:Int64(bitPattern:PlaybackBoundaryIdentity.session(id)));self.pixelFrame=next;self.position=next.time;self.isPreparing=false;self.isSeeking=false
                     self.appliedPixelBoundary(next)
+                    self.prepareQuickSeekIfNeeded()
                 },onSpeed:{ [weak self] speed in
                     guard let self,self.generation==id else{return};self.speedStatus=speed
                 })
@@ -585,6 +733,7 @@ import VistaCore
                 if terminalFailure==nil {beginBoundary(.termination)}
                 recordBoundary(.stopEntered,fields:[.cause:Double(BoundaryCause.termination.rawValue)])
                 clearSeekPresentation()
+                resetQuickSeek()
                 isPlaying=false;isPreparing=false;isSeeking=false;isBuffering=false;speedStatus=PlaybackSpeedStatus();speedMessage=nil;nativeSession=nil;task=nil
                 #if VISTA_LOCAL_MKV_CANDIDATE
                 if let terminalFailure {mkvFatalState.finish(message:session.mkvFailureMessage,cancelled:terminalFailure.isCancellation)}

@@ -366,6 +366,9 @@ struct NativeVideoDeliveryDiagnostics {
  private var item:AVPlayerItem?
  private var asset:AVURLAsset?
  private var bridge:ResourceBridge?
+ #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+ var nextLatencyProbe:SeekLatency258?
+ #endif
  private var recoverySource:(any PlaybackRecoveryControlling)?
  private var observedSourceRecovery=false
  private var running=false,prepared=false
@@ -1004,17 +1007,39 @@ struct NativeVideoDeliveryDiagnostics {
   if !seeking {player?.play()};emitIntent(.command,before:before,issued:!seeking && player != nil)
   #endif
  }
- public func seek(to target:Double,maximumBackward:Double=1,maximumForward:Double=0,presentationID:UUID?=nil)async throws {
+ public func seek(to target:Double,maximumBackward:Double=1,maximumForward:Double=0,presentationID:UUID?=nil,indexedTime:PlaybackSyncTime?=nil,ordinaryFallback:Double?=nil,onFallback:((Double)->Void)?=nil)async throws {
+  #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+  let latencyProbe=nextLatencyProbe
+  nextLatencyProbe=nil
+  bridge?.latencyProbe=latencyProbe
+  #endif
   #if VISTA_VLC_CANDIDATE
   if let vlcDriver{
    // VLC's serialized gate publishes only the latest accepted request's first frame.
-   presentedSeekID=presentationID;try await vlcDriver.seek(to:target);return
+   #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+   latencyProbe?.mark(.issued)
+   #endif
+   presentedSeekID=presentationID;try await vlcDriver.seek(to:target,indexedUS:indexedTime?.microsecondsAtOrAfter,ordinaryFallback:ordinaryFallback,onFallback:onFallback)
+   #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+   latencyProbe?.mark(.engineReturn)
+   #endif
+   return
   }
   #endif
   #if VISTA_LOCAL_MKV_CANDIDATE
-  if let mkvDriver{try await mkvDriver.seek(to:target);presentedSeekID=presentationID;return}
+  if let mkvDriver{
+   #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+   latencyProbe?.mark(.issued)
+   #endif
+   try await mkvDriver.seek(to:target);presentedSeekID=presentationID
+   #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+   latencyProbe?.mark(.engineReturn)
+   #endif
+   return
+  }
   #endif
   guard target.isFinite,target>=0,let player,let item,active else{throw Failure.unsupported}
+  let seekTime=indexedTime.map{CMTime(value:$0.value,timescale:$0.timescale)} ?? CMTime(seconds:target,preferredTimescale:60000)
   #if DEBUG || VISTA_DIAGNOSTICS
   finishMP4SeekTrace(2)
   #if SWIFT_PACKAGE
@@ -1067,7 +1092,11 @@ struct NativeVideoDeliveryDiagnostics {
   // Submit synchronously, then express the current playback intent immediately.
   // The completion callback is still the boundary for accepting this seek's frames.
   let finished=await SeekPlaybackSubmission216.perform(submit:{ completion in
-   player.seek(to:CMTime(seconds:target,preferredTimescale:60000),
+   #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+   latencyProbe?.mark(.issued)
+   latencyProbe?.trackSubmittedTime(value:seekTime.value,timescale:seekTime.timescale)
+   #endif
+   player.seek(to:seekTime,
     toleranceBefore:CMTime(seconds:min(1,max(0,maximumBackward)),preferredTimescale:60000),
     toleranceAfter:CMTime(seconds:min(1,max(0,maximumForward)),preferredTimescale:60000),completionHandler:completion)
   },afterSubmission:{
@@ -1082,13 +1111,16 @@ struct NativeVideoDeliveryDiagnostics {
    }
    self.emitIntent(.command,before:before,issued:issued)
   },completionObserved:{ finished in
+   #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
+   latencyProbe?.mark(.nativeCallback,value:finished ? 1:0)
+   #endif
    #if DEBUG || VISTA_DIAGNOSTICS
    // Captured at the callback, before MainActor continuation scheduling.
    seekTrace.record(.seekCompletionCallback,fields:[.outcome:finished ? 1:0],boundary:true)
    #endif
   })
   #else
-  let finished=await player.seek(to:CMTime(seconds:target,preferredTimescale:60000),toleranceBefore:CMTime(seconds:min(1,max(0,maximumBackward)),preferredTimescale:60000),toleranceAfter:CMTime(seconds:min(1,max(0,maximumForward)),preferredTimescale:60000))
+  let finished=await player.seek(to:seekTime,toleranceBefore:CMTime(seconds:min(1,max(0,maximumBackward)),preferredTimescale:60000),toleranceAfter:CMTime(seconds:min(1,max(0,maximumForward)),preferredTimescale:60000))
   #endif
   #if DEBUG || VISTA_DIAGNOSTICS
   // This includes resuming the Swift continuation on MainActor, not raw decoder completion.

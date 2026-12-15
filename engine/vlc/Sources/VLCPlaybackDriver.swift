@@ -533,11 +533,11 @@ actor VLCAppEngine {
         var status:Int32=0;let snapshot=VLCVistaAudioFinish(pointer,reason,&status);return(snapshot,status)
     }
     struct ManualSeekReceipt {let commandClock:Int64,observationID:UInt64}
-    func seek(_ seconds:Double)->ManualSeekReceipt? {
+    func seek(_ seconds:Double,exactUS:Int64?=nil)->ManualSeekReceipt? {
         let flow=PlaybackFlowTrace.begin(.controlActor,a:3,b:PlaybackFlowTrace.scalar(seconds*1e6));defer{PlaybackFlowTrace.end(flow,.controlActor)}
         guard !closing,let pointer,seconds.isFinite,seconds>=0,seconds<Double(Int64.max)/1e6 else{return nil}
         let previousFlowParent=VFSetParent(flow.id)
-        let receipt=VLCVistaSeekObserved(pointer,Int64((seconds*1e6).rounded()))
+        let receipt=VLCVistaSeekObserved(pointer,exactUS ?? Int64((seconds*1e6).rounded()))
         _ = VFSetParent(previousFlowParent)
         guard receipt.status==0 else{return nil}
         return ManualSeekReceipt(commandClock:VLCVistaClock(),observationID:receipt.command_id)
@@ -1595,6 +1595,9 @@ struct VLCControlDiagnostics {
         var target:Double
         let nonce:UInt64
         let continuation:CheckedContinuation<Void,Error>?
+        var indexedUS:Int64?=nil
+        var ordinaryFallback:Double?=nil
+        var onFallback:((Double)->Void)?=nil
         var isResync=false,intentRevision:UInt64=0
         var expectedNormal:UInt64=0,minimumLateDrop:UInt64=0
         var sourceEpoch:UInt64?=nil,sourceInvalidated=false
@@ -1608,10 +1611,12 @@ struct VLCControlDiagnostics {
     }
     private var pendingSeek:Seek?,currentSeek:Seek?
     private var seekGate:SerializedSeekGate?
-    func seek(to target:Double)async throws{
+    func seek(to rawTarget:Double,indexedUS:Int64?=nil,ordinaryFallback:Double?=nil,onFallback:((Double)->Void)?=nil)async throws{
+        let target=indexedUS.map{Double($0)/1e6} ?? rawTarget
         PlaybackFlowTrace.mark(.controlIntent,a:3,b:PlaybackFlowTrace.scalar(target*1e6),c:Int64(presentationTicket))
         guard active,ready,target.isFinite,target>=0,target<duration else{throw VLCPlaybackError.seek}
-        guard let request=seekGate?.request(Int64((target*1e6).rounded())) else{throw VLCPlaybackError.seek}
+        guard let commandUS=indexedUS ?? Int64(exactly:(target*1e6).rounded()),
+              let request=seekGate?.request(commandUS) else{throw VLCPlaybackError.seek}
         observeSeek(.superseded)
         seekObservationLastReject.removeAll(keepingCapacity:true)
         seekObservations.begin(session:speedSession,nonce:request.request.nonce,target:target,now:ProcessInfo.processInfo.systemUptime)
@@ -1621,7 +1626,7 @@ struct VLCControlDiagnostics {
         #endif
         try await withCheckedThrowingContinuation { continuation in
             pendingSeek?.continuation?.resume(throwing:CancellationError())
-            pendingSeek=Seek(target:target,nonce:presentationTicket,continuation:continuation)
+            pendingSeek=Seek(target:target,nonce:presentationTicket,continuation:continuation,indexedUS:indexedUS,ordinaryFallback:ordinaryFallback,onFallback:onFallback)
             // The synchronous state observer must see the committed seek intent.
             onState?(.seeking)
             observeSeek(.intent,nonce:presentationTicket)
@@ -1877,8 +1882,29 @@ struct VLCControlDiagnostics {
                     } else {
                         refreshSourceState()
                         let dispatchEpoch=currentSourceEpoch,dispatchRecovering=sourceRecovering
-                        guard let receipt=await core.seek(next.target) else{throw VLCPlaybackError.seek}
+                        var receipt=await core.seek(next.target,exactUS:next.indexedUS)
                         guard active,engine===core,currentSeek?.nonce==next.nonce else{break}
+                        if receipt==nil {
+                            if pendingSeek != nil {
+                                _=seekGate?.supersedeUndispatched(nonce:next.nonce)
+                                currentSeek?.continuation?.resume(throwing:CancellationError());currentSeek=nil;continue
+                            }
+                            refreshSourceState()
+                            guard core.context.snapshot().sourceFailures==0 else{throw VLCPlaybackError.source}
+                            guard !Task.isCancelled,sceneActive,!dispatchRecovering,!sourceRecovering,
+                                  dispatchEpoch==currentSourceEpoch, let indexedUS=next.indexedUS,
+                                  let raw=next.ordinaryFallback,raw.isFinite,raw>=0,raw<duration,
+                                  let ordinaryUS=Int64(exactly:(raw*1e6).rounded()),ordinaryUS != indexedUS,
+                                  seekGate?.retargetRejectedManual(nonce:next.nonce,targetUS:ordinaryUS)==true else{throw VLCPlaybackError.seek}
+                            currentSeek?.target=raw;currentSeek?.indexedUS=nil;currentSeek?.ordinaryFallback=nil
+                            receipt=await core.seek(raw,exactUS:ordinaryUS)
+                            guard active,engine===core,currentSeek?.nonce==next.nonce else{break}
+                            if receipt != nil,pendingSeek==nil {
+                                seekObservations.begin(session:speedSession,nonce:next.nonce,target:raw,now:ProcessInfo.processInfo.systemUptime)
+                                next.onFallback?(raw)
+                            }
+                        }
+                        guard let receipt else{throw VLCPlaybackError.seek}
                         let commandClock=receipt.commandClock
                         displayPolicy.command(at:commandClock,preserveTimeline:false)
                         currentSeek?.observationID=receipt.observationID;currentSeek?.sourceEpoch=dispatchEpoch

@@ -4,7 +4,7 @@ import OSLog
 /// A local anonymous timeline. No file names, paths, accounts, URLs, or arbitrary text enter records.
 public enum LifecycleEvent:String,Codable,Sendable {
     case playbackReadPhase
-    case mp4Seek
+    case mp4Seek,seekLatency258
     case shortcutInput
     case finderTagEdit
     case processStart,applicationNotification,scenePhase,viewAppear,viewDisappear
@@ -18,6 +18,11 @@ public enum LifecycleField:String,Codable,Sendable {
     case bridgeID,chunkID,readSeekEpoch,rangeLower,rangeUpper,queuedAt,startedAt,finishedAt,bytes,usedCacheBytes
     case cacheBeforeBytes,cacheAfterBytes,cacheHoleBytes,cacheOverlapBytes,cacheEmpty,cacheMin,cacheMax,selectedCacheBytes
     case toleranceBefore,toleranceAfter,playerTime
+    case seekRawTarget,seekIndexState,seekSnapped,seekContainer,seekIssueMS,seekFirstReadMS
+    case seekFirstResponseMS,seekLastResponseMS,seekDeliveredBytes,seekCallbackMS,seekCallbackSuccess
+    case seekReadSpanBeforeCallbackMS,seekReadSpanAfterCallbackMS,seekNoDemandAfterCallbackMS,seekAfterCallbackBytes,seekTimelineOverflow
+    case seekMediaTick,seekMediaTimescale
+    case seekEngineMS,seekFirstFrameMS,seekFirstPTS,seekTargetFrameMS,seekRendererMS
     case sourceCallKind,sourceCallID,seekTarget,framePTS,queryPTS,diagnosticCount,diagnosticSuppressed,initialActive,initialQueued
     case handleFrame,targetDiameter,targetInset
     case orderOutcome,fromOrdinal,requestedOrdinal,appliedOrdinal,gazeObservable,physicalAttemptObservable
