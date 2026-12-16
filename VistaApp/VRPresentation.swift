@@ -243,7 +243,7 @@ struct VRImmersiveView: View {
     @State private var systemRenderer = SystemVideoPresenter()
     @State private var playbackBoundaries=ImmersivePlaybackBoundaryState()
     @State private var placement = Entity()
-    @State private var controllerEntryPose:VRInitialPose?
+    @State private var controllerFallbackEntryPose:VRInitialPose?
     @State private var controllerReference:Entity = {let entity=Entity();entity.position=[0,1.5,0];return entity}()
     @State private var controlsAnchor: AnchorEntity = {
         let anchor = AnchorEntity(.head)
@@ -480,6 +480,9 @@ struct VRImmersiveView: View {
         .onChange(of: presentation.message) {_,message in if message != nil {presentation.endControllerNavigation(showError:true);presentation.holdControls()}}
         .onChange(of: presentation.settings) { _, _ in cancelControllerResetSample() }
         .onChange(of: presentation.calibrationRequest) { _, _ in cancelControllerResetSample() }
+        .onChange(of:presentation.calibration.controllerRevision,initial:true) { _,_ in
+            placeControls(controlEntity)
+        }
         .onChange(of: presentation.player.map(ObjectIdentifier.init)) { _, _ in cancelControllerResetSample();synchronizeScrubOwner() }
         .onChange(of: presentation.advancing) { _, value in if value {cancelControllerResetSample()} }
         .onChange(of: presentation.scrubbing) { _, value in if value {cancelControllerResetSample()} }
@@ -594,9 +597,14 @@ struct VRImmersiveView: View {
             for _ in 0..<180 {
                 guard !Task.isCancelled else{return}
                 if controlsAnchor.isAnchored {
-                    if controllerEntryPose == nil {controllerEntryPose=VRInitialPose(matrix:controlsAnchor.transformMatrix(relativeTo:nil))}
-                    updateControllerReference()
-                    placeControls(controlEntity)
+                    if controllerFallbackEntryPose == nil {
+                        controllerFallbackEntryPose=VRInitialPose(matrix:controlsAnchor.transformMatrix(relativeTo:nil))
+                    }
+                    // A late scene anchor is fallback only, not a second placement.
+                    if presentation.calibration.controllerPose == nil {
+                        updateControllerReference()
+                        placeControls(controlEntity)
+                    }
                     return
                 }
                 do {try await Task.sleep(for:.milliseconds(16))} catch{return}
@@ -607,8 +615,8 @@ struct VRImmersiveView: View {
             cancelControllerResetSample()
             let request=presentation.calibrationRequest,owner=presentation.player
             let ownerGeneration=owner?.playbackGeneration
-            let controllerRevision=presentation.calibration.controllerRevision
-            if let result=await presentation.calibration.captureResult(using:DeviceInitialPose()) {
+            let stabilize=presentation.calibration.isInitialControllerCapture && !presentation.testPattern
+            if let result=await presentation.calibration.captureResult(using:DeviceInitialPose(settleOnEntry:stabilize)) {
                 guard !Task.isCancelled,presentation.calibrationRequest==request,
                       presentation.player === owner,owner?.playbackGeneration==ownerGeneration,
                       presentation.calibration.isCurrent(result) else {
@@ -616,7 +624,6 @@ struct VRImmersiveView: View {
                     return
                 }
                 resetManualDirection()
-                if presentation.calibration.controllerRevision != controllerRevision {updateControllerReference()}
                 result.trace.record(.offsetsCleared)
             }
         }
@@ -934,25 +941,25 @@ struct VRImmersiveView: View {
                 .accessibilityIdentifier("playbackElapsed")
             CompactPlaybackProgress(value:Binding(get:{presentation.scrubbing ? scrubPosition:PlaybackProgress.clamp(player.progressPosition,duration:duration)},set:{value in
                 guard presentation.player === player,player.playbackGeneration==scrubOwner else{return}
-                scrubInteraction.update(value,owner:scrubOwner,initialPosition:PlaybackProgress.clamp(player.progressPosition,duration:duration))
+                scrubInteraction.update(value,owner:scrubOwner,initialPosition:PlaybackProgress.clamp(player.progressPosition,duration:duration),syncIndex:player.activeSyncIndex,indexState:player.scrubIndexDiagnosticState)
                 if !presentation.scrubbing {
                     presentation.scrubbing=true;presentation.holdControls()
                 }
-                scrubPosition=value
+                scrubPosition=scrubInteraction.position
             }),in:0...(duration ?? 1),onEditingChanged:{ editing,request in
                 guard presentation.player === player,player.playbackGeneration==scrubOwner else{
                     VRProgressInputSession.gate(request:request,mask:(presentation.player === player ? 0:1) | (player.playbackGeneration==scrubOwner ? 0:2),editing:editing);return
                 }
                 if editing {
-                    scrubInteraction.begin(owner:scrubOwner,position:PlaybackProgress.clamp(player.progressPosition,duration:duration))
+                    scrubInteraction.begin(owner:scrubOwner,position:PlaybackProgress.clamp(player.progressPosition,duration:duration),syncIndex:player.activeSyncIndex,indexState:player.scrubIndexDiagnosticState)
                     if !presentation.scrubbing {scrubPosition=PlaybackProgress.clamp(player.progressPosition,duration:duration)}
                     presentation.scrubbing=true;presentation.holdControls()
                 }
                 else {
-                    let target=scrubInteraction.finish(owner:scrubOwner);presentation.scrubbing=false
+                    let target=scrubInteraction.finishSelection(owner:scrubOwner);presentation.scrubbing=false
                     let gate=(target == nil ? 4:0) | (enabled ? 0:8) | (presentation.active ? 0:16) | (presentation.stopping ? 32:0) | (presentation.player === player ? 0:1)
                     VRProgressInputSession.gate(request:request,mask:gate,editing:false)
-                    if let target,enabled,presentation.active,!presentation.stopping,presentation.player === player {player.seek(to:target)}
+                    if let target,enabled,presentation.active,!presentation.stopping,presentation.player === player {player.seek(from:target)}
                     presentation.revealControls()
                 }
             },onCancelled:{
@@ -1084,18 +1091,17 @@ struct VRImmersiveView: View {
             }
             guard controlVisual.resetRequest.finish(ticket) else{return}
             controlVisual.resetPoseTask=nil;controlVisual.resetTicket=nil
-            guard let pose,VRControllerReference.placement(entry:pose,vertical:pose,horizontal:pose.orientation) != nil,
+            guard let pose,VRControllerReference.initialOrResetPlacement(calibrated:pose,sceneEntry:nil) != nil,
                   presentation.calibration.acceptControllerReset(pose,at:ProcessInfo.processInfo.systemUptime) else {
                 recordControllerReset(.unavailable,ticket:ticket,controls:controlEntity,sample:pose);return
             }
-            applyControllerReset(pose:pose)
+            applyControllerReset()
             recordControllerReset(.applied,ticket:ticket,controls:controlEntity,sample:pose)
         }
     }
-    private func applyControllerReset(pose:VRInitialPose) {
+    private func applyControllerReset() {
         controlVisual.facingTask?.cancel()
         // Rebase the default location as well as attitude from the same fresh head sample.
-        controllerEntryPose=pose
         presentation.controlsOffset = .zero
         updateControllerReference(forceReset:true)
         controlVisual.poseCacheSource=3
@@ -1139,16 +1145,18 @@ struct VRImmersiveView: View {
         presentation.settings.yawDegrees = 0; presentation.settings.pitchDegrees = 0; presentation.settings.rollDegrees = 0
     }
     private func updateControllerReference(forceReset:Bool=false) {
-        guard let entry=controllerEntryPose else{return}
         let controllerPose=presentation.calibration.controllerPose
         // Video recenter and angle edits never replace this independent controller basis.
-        let heading=controllerPose?.orientation ?? simd_quatf(angle:0,axis:[0,1,0])
-        guard let basis=VRControllerReference.placement(entry:entry,vertical:controllerPose,horizontal:heading) else{return}
+        guard let sample=controllerPose ?? controllerFallbackEntryPose,
+              let basis=VRControllerReference.initialOrResetPlacement(calibrated:controllerPose,sceneEntry:controllerFallbackEntryPose) else{return}
         let pose=basis.reference
         // A release animation must never apply its old target after a reference change.
         controlVisual.referenceRevision &+= 1
         if !draggingControls {controlVisual.facingTask?.cancel()}
         controlVisual.defaultPlacement=basis
+        if controllerPose != nil {
+            controlVisual.poseApplication.didApply(presentation.calibration.controllerRevision)
+        }
         let oldReference=controllerReference.transformMatrix(relativeTo:nil)
         let oldLocal=Transform(scale:.one,rotation:controlVisual.orientation,translation:VRControllerPlacement.origin+presentation.controlsOffset).matrix
         controllerReference.position=pose.position;controllerReference.orientation=pose.orientation
@@ -1162,15 +1170,22 @@ struct VRImmersiveView: View {
             presentation.controlsOffset=local.translation-VRControllerPlacement.origin
             controlVisual.orientation=local.rotation
         }
-        let viewer=controllerReference.convert(position:(controllerPose ?? entry).position,from:nil)
+        let viewer=controllerReference.convert(position:sample.position,from:nil)
         controlVisual.viewer=viewer
         controlVisual.worldFrame=VRControllerWorldFrame.frame(parentWorld:controllerReference.orientation(relativeTo:nil))
-        controlVisual.cachedHead=(controllerPose ?? entry).orientation
+        controlVisual.cachedHead=sample.orientation
         controlVisual.poseCacheSource=controllerPose == nil ? 0:1
         controlVisual.poseCacheWritten=ProcessInfo.processInfo.systemUptime
         if !draggingControls && (forceReset || !presentation.preservePlacementAcrossFiles) {controlVisual.orientation=VRControllerWorldFrame.facing(position:VRControllerPlacement.origin+presentation.controlsOffset,viewer:viewer,frame:controlVisual.worldFrame,previous:controlVisual.orientation,forwardTiltDegrees:presentation.calibration.initialControllerTiltDegrees,yawOffsetDegrees:controllerSideYaw(position:VRControllerPlacement.origin+presentation.controlsOffset))}
     }
     private func placeControls(_ controls: Entity?) {
+        // The video startup can replace its generation after capture starts. A
+        // successful controller sample still belongs to this immersive scene.
+        if !presentation.testPattern && controlVisual.poseApplication.needsCalibration(
+            presentation.calibration.controllerRevision,hasPose:presentation.calibration.controllerPose != nil
+        ) {
+            updateControllerReference()
+        }
         guard let controls else { return }
         if controlEntity !== controls {controlVisual.entity=controls}
         // Controller range is centered on the video front, independently of restored vertical placement.
@@ -1183,7 +1198,15 @@ struct VRImmersiveView: View {
             controlVisual.orientation=VRControllerWorldFrame.upright(controlVisual.orientation,frame:controlVisual.worldFrame,forwardTiltDegrees:presentation.calibration.initialControllerTiltDegrees)
         }
         controls.orientation = presentation.testPattern ? simd_quatf() : controlVisual.orientation
-        updateFade(controls,visible:presentation.testPattern || presentation.controlsVisible)
+        let waitingForEntry = !presentation.testPattern && presentation.calibration.awaitsInitialControllerPose
+        let showControls=presentation.testPattern || (presentation.controlsVisible && !waitingForEntry)
+        if waitingForEntry {
+            // Do not fade out a newly attached panel from the provisional pose.
+            controlVisual.fadeTask?.cancel();controlVisual.fadeTask=nil
+            controlVisual.fadeTarget=false
+            controls.components.set(OpacityComponent(opacity:0))
+            controls.isEnabled=false
+        } else {updateFade(controls,visible:showControls)}
         recordProgressVisibility(controls,reason:1)
         if moveHandle.parent != controls {controls.addChild(moveHandle)}
         moveHandle.isEnabled=false
@@ -1194,7 +1217,7 @@ struct VRImmersiveView: View {
             controlVisual.orientation=controllerLeveled(controlVisual.orientation,position:controls.position)
             controls.orientation=controlVisual.orientation
         }
-        if presentation.controlsVisible {moveHandle.components.set(InputTargetComponent(allowedInputTypes:.indirect))}
+        if showControls {moveHandle.components.set(InputTargetComponent(allowedInputTypes:.indirect))}
         else {moveHandle.components.remove(InputTargetComponent.self)}
         if !presentation.testPattern,presentation.active,controls.scene != nil,
            let request=controlVisual.poseAudit.loaded(controllerPoseScope(controls),state:controllerPoseEntryState) {
@@ -1319,7 +1342,7 @@ struct VRImmersiveView: View {
               panel:ObjectIdentifier(controls),parent:controls.parent.map(ObjectIdentifier.init))
     }
     private var controllerPoseEntryState:Int {
-        presentation.calibration.controllerPose != nil && controllerEntryPose != nil ? 2:(controllerEntryPose != nil ? 1:0)
+        presentation.calibration.controllerPose != nil ? 2:(controllerFallbackEntryPose != nil ? 1:0)
     }
     private func recordControllerPose(cause:Int,request:Int,controls:Entity,cancelReason:Int=0) {
         controlVisual.poseDetailTask?.cancel()
@@ -1613,6 +1636,7 @@ struct VRImmersiveView: View {
     var referenceRevision:UInt64=0
     var uprightAudit=VRControllerUprightAudit()
     var defaultPlacement:VRControllerReference.Placement?
+    var poseApplication=VRControllerPoseApplication()
     var poseAudit=VRControllerPoseAudit()
     var movePoseScope:VRControllerPoseAudit.Scope?
     var recenterAppliedTrace:UInt64=0

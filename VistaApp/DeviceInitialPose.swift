@@ -5,9 +5,10 @@ import Foundation
 /// Initial placement, a bounded reset sample, or active control drag. No anchors, authorization requests or pose persistence.
 struct DeviceInitialPose: VRInitialPoseProvider {
     var resetSample = false
+    var settleOnEntry = false
     func sample() async throws -> VRInitialPose? {try await sample(trace:nil)}
     func sample(trace:VRRecenterTrace?) async throws ->VRInitialPose? {
-        trace?.record(.providerBegin,fields:[.detail:resetSample ? 1:0])
+        trace?.record(.providerBegin,fields:[.detail:resetSample ? 1:settleOnEntry ? 2:0])
         guard WorldTrackingProvider.isSupported else {trace?.record(.providerEnd,outcome:1);return nil}
         guard WorldTrackingProvider.requiredAuthorizations.isEmpty else {trace?.record(.providerEnd,outcome:2);return nil}
         let normalToken=await MainActor.run {ControllerPoseProbeGate.shared.beginNormal()}
@@ -20,10 +21,12 @@ struct DeviceInitialPose: VRInitialPoseProvider {
             session.stop()
         }
         var queries=0,missing=0,untracked=0,invalid=0,outcome=0
+        var stability=VRInitialPoseStability()
+        var settleRejected=0
         defer {
             let state=provider.state == .running ? 1:(provider.state == .stopped ? 3:0)
             timeout.cancel();session.stop();ControllerPoseProbeGate.shared.endNormal(normalToken)
-            trace?.record(.providerEnd,outcome:outcome,fields:[.poseState:Double(state),.poseQueries:Double(queries),.poseMissing:Double(missing),.poseUntracked:Double(untracked),.poseInvalid:Double(invalid),.timeout:ContinuousClock.now>=totalDeadline ? 1:0])
+            trace?.record(.providerEnd,outcome:outcome,fields:[.poseState:Double(state),.poseQueries:Double(queries),.poseMissing:Double(missing),.poseUntracked:Double(untracked),.poseInvalid:Double(invalid),.detail:Double(settleRejected),.timeout:ContinuousClock.now>=totalDeadline ? 1:0])
         }
         do {
             return try await withTaskCancellationHandler {
@@ -40,15 +43,22 @@ struct DeviceInitialPose: VRInitialPoseProvider {
                         let anchor=provider.queryDeviceAnchor(atTimestamp:CACurrentMediaTime())
                         let timing=VRPoseSampleTiming(queryStarted:queryStarted,queryFinished:ProcessInfo.processInfo.systemUptime)
                         if let anchor {
-                            if !anchor.isTracked {untracked+=1}
+                            if !anchor.isTracked {untracked+=1;stability.invalidateWindow()}
                             else if let pose=VRInitialPose(matrix:anchor.originFromAnchorTransform) {
                                 if resetSample,ContinuousClock.now>=resetDeadline {outcome=3;return nil}
+                                if settleOnEntry && !resetSample && !stability.accepts(
+                                    position:pose.position,at:ProcessInfo.processInfo.systemUptime
+                                ) {
+                                    settleRejected+=1
+                                    try await Task.sleep(for:.milliseconds(50))
+                                    continue
+                                }
                                 var fields:[LifecycleField:Double]=[.recenterSensorAgeKnown:0]
                                 if let ms=timing.queryMS {fields[.recenterQueryMS]=ms}
                                 trace?.record(.sampleTiming,fields:fields)
                                 return pose.withSampleTiming(timing)
-                            } else {invalid+=1}
-                        } else {missing+=1}
+                            } else {invalid+=1;stability.invalidateWindow()}
+                        } else {missing+=1;stability.invalidateWindow()}
                     }
                     if provider.state == .stopped {outcome=ContinuousClock.now>=totalDeadline ? 3:4;return nil}
                     try await Task.sleep(for:.milliseconds(50))

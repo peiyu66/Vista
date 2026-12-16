@@ -132,3 +132,59 @@ private struct ScrubSyntheticSource: MediaByteSource {
         try #require(condition())
     }
 }
+
+extension NativeScrubSubmissionTests {
+    @Test func quickSeekReadsRealSyncMetadataThroughTheExistingPlaybackProvider() async throws {
+        let source = ScrubSyntheticSource(data: try Data(contentsOf: Bundle.module.url(forResource:"SyntheticSeek",withExtension:"mp4")!))
+        let session=NativePlaybackSession(stallLimit:5,muted:true)
+        var displayed:Double?
+        var duration:Double?
+        let task=Task {
+            try await session.play(file:MediaFile(components:["synthetic-index.mp4"]),source:source,
+                onInfo:{duration=$0.duration},onState:{_ in},onFrame:{displayed=$0.time})
+        }
+        defer {session.stop();task.cancel()}
+        try await wait {displayed != nil}
+        let videoDuration=try #require(duration)
+        let sync=try await MP4SyncIndexReader.read(MediaFile(components:["synthetic-index.mp4"]),source:source,duration:videoDuration)
+        let owner=UUID()
+        var edit=PlaybackScrubInteraction()
+        edit.update(3.1,owner:owner,initialPosition:0,syncIndex:sync)
+        let committed=edit.finishSelection(owner:owner)
+        let selection=try #require(committed)
+        #expect(selection.isFast)
+        #expect(abs(selection.position-2.75)<0.002)
+        let exact=try #require(sync.exactTime(at:selection.position))
+        try await session.seek(to:selection.position,maximumBackward:0,maximumForward:0,indexedTime:exact)
+        try await wait {(displayed ?? 0) >= 2.70}
+        #expect(abs((displayed ?? 0)-2.75)<0.15)
+    }
+}
+
+#if VISTA_NATIVE_PLAYER_EXPERIMENT
+extension NativeScrubControllerSubmissionTests {
+    @Test(arguments:["mp4","m4v","mov"]) func mp4ScrubAutomaticallySnapsAfterBackgroundIndexPreparation(container:String) async throws {
+        let source=ScrubSyntheticSource(data:try Data(contentsOf:Bundle.module.url(forResource:"SyntheticSeek",withExtension:"mp4")!))
+        let player=PlaybackController(engine:HardwarePlayback(muteAudioForTesting:true))
+        defer {player.stop()}
+        let file=try MediaFile(components:["automatic-index."+container])
+        #expect(player.activeSyncIndex==nil)
+        player.play(file:file,source:source)
+        try await wait {player.activeSyncIndex != nil && player.pixelFrame != nil}
+        let owner=player.playbackGeneration
+        let index=try #require(player.activeSyncIndex)
+        var edit=PlaybackScrubInteraction()
+        edit.update(3.1,owner:owner,initialPosition:player.position,syncIndex:index)
+        let committed=edit.finishSelection(owner:owner)
+        let selection=try #require(committed)
+        #expect(selection.isFast)
+        #expect(abs(selection.position-2.75)<0.002)
+        player.seek(from:selection)
+        #expect(abs(player.progressPosition-2.75)<0.002)
+        try await wait {!player.isPreparing && player.position>=2.70}
+        player.stop()
+        #expect(player.playbackGeneration != owner)
+        #expect(player.activeSyncIndex==nil)
+    }
+}
+#endif

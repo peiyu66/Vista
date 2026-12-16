@@ -89,19 +89,17 @@ struct PlaybackView: View {
                         Text(VistaL10n.text("%@ · %@ × %@" , String(describing: trackInfo.codec), String(describing: trackInfo.width), String(describing: trackInfo.height))).accessibilityIdentifier("videoTrackInfo")
                         Slider(value: Binding(get: { scrubTime }, set: { value in
                             guard player.playbackGeneration == scrubOwner else { return }
-                            scrubInteraction.update(value, owner: scrubOwner, initialPosition: scrubTime)
-                            scrubTime = value; isScrubbing = true
+                            scrubInteraction.update(value, owner:scrubOwner,initialPosition:scrubTime,syncIndex:player.activeSyncIndex,indexState:player.scrubIndexDiagnosticState)
+                            scrubTime = scrubInteraction.position; isScrubbing = true
                         }), in: 0...trackInfo.duration, onEditingChanged: { editing in
                             guard player.playbackGeneration == scrubOwner else { return }
                             if editing {
-                                scrubInteraction.begin(owner: scrubOwner, position: scrubTime)
+                                scrubInteraction.begin(owner:scrubOwner,position:scrubTime,syncIndex:player.activeSyncIndex,indexState:player.scrubIndexDiagnosticState)
                                 isScrubbing = true
                             } else {
                                 isScrubbing = false
-                                let submitted = scrubInteraction.finish(owner: scrubOwner) { target in
-                                    player.seek(to: target)
-                                }
-                                if !submitted { scrubTime = player.progressPosition }
+                                if let selection=scrubInteraction.finishSelection(owner:scrubOwner) {player.seek(from:selection)}
+                                else {scrubTime=player.progressPosition}
                             }
                         })
                             .id(scrubOwner)

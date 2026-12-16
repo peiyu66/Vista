@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "acceptedBuild": 262,
+  "date": "2026-12-15",
+  "appStoreBuildUnchanged": 244,
+  "baseRevision": "2b361680cc15fadcc617708be93f25a600965e25",
+  "scope": "Accepted development source and diagnostic build, not a store release.",
+  "verification": {
+    "diagnosticVisionOSBuild": "passed and signed; no automatic trial",
+    "macFocusedSwift": {
+      "passed": 81,
+      "suites": 20
+    },
+    "parserPython": {
+      "passed": 3
+    },
+    "serializedMKVSeekGate": "standalone synthetic verification; one safe fallback, newer request and timeout block retry",
+    "userVisionPro": {
+      "260": [
+        "MP4 natural seeks no longer felt stalled"
+      ],
+      "262": [
+        "seated initial controller placement",
+        "MKV natural seeks"
+      ]
+    },
+    "notAsserted": [
+      "all file variants",
+      "all head poses",
+      "visionOS M4V/MOV runtime",
+      "store submission or publication"
+    ],
+    "ordinaryVisionOSRelease": "unsigned build passed; no specialized seek recorder or automated trial; not uploaded"
+  },
+  "changedInputsSHA256": {
+    "Resources/en.lproj/Localizable.strings": "97a4ad32516e1d4ab1fc6e5253ae31db0b30c17b1a105f9bab332b971ffe0af8",
+    "Resources/zh-Hant.lproj/Localizable.strings": "9eda349231efb53dcfa8ed6cc90b6b8e36846ae80eb1e0120bf2917215582f6b",
+    "Sources/VistaCore/LifecycleDiagnostics.swift": "fb01fd07816d0a6ecd90982b1b4d21076f75169ac5aaf1db57b9dc4f51844d05",
+    "Sources/VistaCore/MKVSyncIndexReader.swift": "a5eb6423be2e5fe09bb5274280abb757f74e0638a959b38e1205d3124947c7a0",
+    "Sources/VistaCore/MP4SeekDiagnostics.swift": "02923d49abe6f972ae570a04e3a9d38f163a08082ec99e1d26c726dfc12e1c5b",
+    "Sources/VistaCore/MP4SyncIndexReader.swift": "522210218186e1663e6a26a5ef16a0cef8361fede7029c34240391f1cb06d9b4",
+    "Sources/VistaCore/PlaybackScrubInteraction.swift": "ba4dd9e08d3a914bf0f1b6d6087e01022f1466c1f12040448bfa442aaf3d68ae",
+    "Sources/VistaCore/VRViewCalibration.swift": "ef44c62d915b475931956c9c4d308d3a220c3871ffbb3820442f6635ce76782f",
+    "Sources/VistaMedia/HardwarePlayback.swift": "85396db8e76422ca744c6fcbb86ebdc040a684bb3b0a958b870d861cd24c0358",
+    "Sources/VistaMedia/NativePlaybackSession.swift": "18df8cf7cd5286b39e4b2fca02bfd5c0d5c92c9546897c4760205fa0206a8b76",
+    "Sources/VistaMedia/PlaybackController.swift": "10ffa143cda383b7fa7677170e05b9bb5c62518a962e81fa4f598f85cac87758",
+    "Tests/VistaCoreTests/MKVSyncIndexReaderTests.swift": "5e703b09c97090805eb34b10d8d8262909ab4aa5de7663080f541508e768eaee",
+    "Tests/VistaCoreTests/MP4SyncIndexReaderTests.swift": "1e192d723edee8649b0ce0307b18ea4a5641d03b86bba6ce345df92560debfd8",
+    "Tests/VistaCoreTests/NativeScrubSubmissionTests.swift": "154f603311c6eb95bd2b79831e04b8523db12b2f36e749cd1502489ca12dbf0c",
+    "Tests/VistaCoreTests/PlaybackScrubInteractionTests.swift": "9c97f307f8fb9528ab9ead197f20b5d4b74b5d5a0b66e969f8e94ab1a553123f",
+    "Tests/VistaCoreTests/SeekLatency258Tests.swift": "1e1bea5aeab21b87e773e62733f15890a4e9eb81e0d4ba7342c7217906fd1646",
+    "Tests/VistaCoreTests/VRViewCalibrationTests.swift": "2fd4bc96259cc18e8c88af75c9da3e1d0013cec85be39e5034b42809a6640f6d",
+    "Vista.xcodeproj/project.pbxproj": "d4fe55af2917042cfc935e0d0cffb0e4189671e8992baa4051fdf65c4d43a667",
+    "VistaApp/DeviceInitialPose.swift": "44f6bf206dcaaf67a5a061f35aea778fb2fc02ba3abccd84ed0b2c5b8ffc6fbf",
+    "VistaApp/PlaybackView.swift": "d88af222ea2b176535e4cac6b5fc7ad50bcb3d0c65f1123613f81bb75344dde9",
+    "VistaApp/VRPresentation.swift": "a1533754ebcb5cec5a90e13775458acbf3cb93ed5084048bccac0fda107a58f7",
+    "VistaBrowser.xcodeproj/project.pbxproj": "c2d6561ff4d45565d6104c1daa2311c838301eb6d5c353f37c7ce6a19b686ed6",
+    "engine/vlc/Sources/SerializedSeekPolicy.swift": "b704f194653ec5d4073d4016de8ce85faf15e9805068d21f07046adb8d44dcc7",
+    "engine/vlc/Sources/VLCPlaybackDriver.swift": "4ab89865e8d26babb5164d83cd1de79bfcc3653a00db97244bb044a7f126d605",
+    "tools/MP4SeekDiagnostics/VerifyMKVSeekFallback.swift": "ed50514cd5700403d7bfcc6f7125d130ebd474f572d9d6d7c6ed9f6e138e74c5",
+    "tools/MP4SeekDiagnostics/slow_scrub.py": "821dea66b0174efed1072dd05615fa1218e293dddcaadb37a6d2268788825777",
+    "tools/MP4SeekDiagnostics/test_slow_scrub.py": "d9e9cb0d96f670779239e9ea28447a5cbf7a247b7125800247a1c551160c67f0"
+  }
+}

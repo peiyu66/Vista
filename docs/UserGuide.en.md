@@ -22,6 +22,8 @@ Download a [demo video](DemoVideo.en.md) and follow the steps on that page to pl
 
 Select a video, then use the playback controller to pause, play, switch videos, or seek. Drag the timeline to choose a playback position. Available playback speeds depend on the video. High speeds or demanding videos may still stall; reduce the speed if needed.
 
+Starting in 1.0.2, releasing the timeline snaps to a keyframe when a usable index is available. The landing point may differ slightly from where you release. Without a usable index, regular seeking is still available.
+
 Choose 180°, 360°, or centered equidistant fisheye projection, and mono, side-by-side, or over-under layout as appropriate. Format choices can be saved per video. Projection settings cannot correct every lens or file. Compatibility also depends on the video codec, specifications, and audio, not just the file extension.
 
 ## Controller and viewing direction

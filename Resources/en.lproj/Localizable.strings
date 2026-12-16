@@ -311,6 +311,7 @@
 "準備時間（自請求起累計）：" = "Preparation time (cumulative since request):";
 "播放結束" = "Playback ended";
 "跳轉已取消，可重新拖曳。" = "Seek canceled. You can drag again.";
+"尚未取得定位畫面，可重新拖曳。" = "The seek frame is not available yet. You can drag again.";
 "跳轉失敗，可停止後重試。" = "Seek failed. Stop playback and try again.";
 "已暫停" = "Paused";
 "繼續播放中" = "Resuming playback";
