@@ -364,6 +364,11 @@ struct NativeVideoDeliveryDiagnostics {
  #endif
  private var player:AVPlayer?
  private var item:AVPlayerItem?
+ // Paired with media.add(output); keep the exact output for normal and error teardown.
+ private var videoOutput:AVPlayerItemVideoOutput?
+ #if VISTA_DIAGNOSTICS
+ private var outputLifecycleTrace:UInt64?
+ #endif
  private var asset:AVURLAsset?
  private var bridge:ResourceBridge?
  #if VISTA_DIAGNOSTICS && VISTA_SEEK_LATENCY258
@@ -1457,7 +1462,13 @@ struct NativeVideoDeliveryDiagnostics {
    asset=urlAsset;urlAsset.resourceLoader.setDelegate(loader,queue:.main)
    let media=AVPlayerItem(asset:urlAsset);item=media
    let output=AVPlayerItemVideoOutput(pixelBufferAttributes:nil)
-   media.add(output)
+   media.add(output);videoOutput=output
+   #if VISTA_DIAGNOSTICS
+   let outputTrace=LifecycleDiagnostics.shared.nextID()
+   outputLifecycleTrace=outputTrace
+   LifecycleDiagnostics.shared.record(.nativeVideoOutput,[.phase:1,.trace:Double(outputTrace),
+    .session:Double(PlaybackBoundaryIdentity.session(frameSession))])
+   #endif
    let native=AVPlayer(playerItem:media);player=native;native.isMuted=muted;native.defaultRate=1
    // Apple recommends NO when a ResourceLoader delegate supplies the media bytes.
    native.automaticallyWaitsToMinimizeStalling=waitPolicy.automaticallyWaits
@@ -1642,6 +1653,19 @@ struct NativeVideoDeliveryDiagnostics {
   #if os(visionOS)
   displayClock?.stop();displayClock=nil
   #endif
+  if let output=videoOutput {
+   let owningItem=item
+   owningItem?.remove(output)
+   videoOutput=nil
+   #if VISTA_DIAGNOSTICS
+   if let trace=outputLifecycleTrace {
+    let detached=owningItem.map{!$0.outputs.contains(where:{$0 === output})} ?? false
+    LifecycleDiagnostics.shared.record(.nativeVideoOutput,[.phase:2,.trace:Double(trace),
+     .session:Double(PlaybackBoundaryIdentity.session(frameSession)),.outcome:detached ? 1:0])
+   }
+   outputLifecycleTrace=nil
+   #endif
+  }
   player?.replaceCurrentItem(with:nil)
   let old=bridge;bridge=nil;old?.onReadFailure=nil;old?.onReadProgress=nil;old?.onRangeBegin=nil;old?.onRangeEnd=nil
   await old?.stop()

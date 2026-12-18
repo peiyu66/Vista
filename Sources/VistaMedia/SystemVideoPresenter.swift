@@ -41,11 +41,63 @@ import VistaCore
     @ObservationIgnored private var displayRetirementSession:UUID?
     @ObservationIgnored private var displayExitID:UUID?
 
+    #if VISTA_DIAGNOSTICS
+    @ObservationIgnored private var exitLifetimeTrace:UInt64?
+    private static var activeExitProbes=0
+
+    /// A baseline for both arms. Reads only the original references and never retains
+    /// them across suspensions. Observations are sample times, not proof of GPU release.
+    @available(visionOS 26.0,*)
+    func observeExitLifetime(placement:Entity,controlsAnchor:Entity,controllerReference:Entity,
+                             attachment:Entity?,customVideoEntity:Entity,oldPlayer:PlaybackController?) {
+        let trace=LifecycleDiagnostics.shared.nextID()
+        exitLifetimeTrace=trace
+        let session=lastSubmittedSession.map{Double(PlaybackBoundaryIdentity.session($0))}
+        let presenter=DisplayExitWeakWitness(self)
+        let primary=DisplayExitWeakWitness(video)
+        let installed=DisplayExitWeakWitness((entity.model?.materials.first as? VideoMaterial)?.videoRenderer)
+        let shared=DisplayExitWeakWitness(sharedVideoMaterial?.videoRenderer)
+        let staged=DisplayExitWeakWitness((stagedModel?.materials.first as? VideoMaterial)?.videoRenderer)
+        let held=DisplayExitWeakWitness(heldPresentation?.renderer)
+        let player=DisplayExitWeakWitness(oldPlayer)
+        let nodes=[placement,controlsAnchor,controllerReference,attachment,entity,customVideoEntity]
+            .map { DisplayExitWeakWitness($0) }
+        let clock=ContinuousClock(),start=clock.now
+        let uptime=ProcessInfo.processInfo.systemUptime
+        @MainActor func emit(_ phase:Int,_ scheduled:Int) {
+            var alive=0,attached=0,parented=0
+            for (index,node) in nodes.enumerated() {
+                guard let value=node.value else{continue}
+                alive |= 1 << index
+                if value.scene != nil {attached |= 1 << index}
+                if value.parent != nil {parented |= 1 << index}
+            }
+            let objects=[presenter.isAlive,primary.isAlive,installed.isAlive,shared.isAlive,staged.isAlive,held.isAlive,player.isAlive]
+            for (index,exists) in objects.enumerated() where exists {alive |= 1 << (index+6)}
+            var values:[LifecycleField:Double]=[.trace:Double(trace),.phase:Double(phase),.ordinal:Double(scheduled),
+                .aliveMask:Double(alive),.sceneMask:Double(attached),.parentMask:Double(parented),
+                .durationMS:(ProcessInfo.processInfo.systemUptime-uptime)*1000]
+            if let session {values[.session]=session}
+            LifecycleDiagnostics.shared.record(.displayExitLifetime,values)
+        }
+        emit(1,0)
+        guard Self.activeExitProbes<8 else{emit(3,0);return}
+        Self.activeExitProbes+=1
+        Task { @MainActor in
+            defer { Self.activeExitProbes-=1 }
+            for seconds in [1,5,15,30,60,90] {
+                do {try await clock.sleep(until:start.advanced(by:.seconds(seconds)))}catch{return}
+                emit(2,seconds)
+            }
+        }
+    }
+    #endif
+
     @available(macOS 26.0,visionOS 26.0,*)
-    func captureDisplayRetirement(request:Int64,timeout:Duration = .seconds(5))->DisplayRetirementJob {
+    func captureDisplayRetirement(request:Int64,timeout:Duration = .seconds(5),sceneExit:Bool=false)->DisplayRetirementJob {
         if let existing=displayRetirementJob,existing.incarnation==displayRetirementIncarnation {return existing}
         let job=DisplayRetirementJob(request:request,component:1,incarnation:displayRetirementIncarnation,
-                                    mode:displayRetirementMode,timeout:timeout)
+                                    mode:displayRetirementMode,timeout:timeout,warningOnly:sceneExit)
         guard displayRetirementMode.cleansRenderer else {
             job.resolve(.unavailable);return job
         }
@@ -57,11 +109,30 @@ import VistaCore
         #endif
         displayRetirementJob=job;displayRetirementSealed=true
         let jobID=job.id
+        let retirementStart=ProcessInfo.processInfo.systemUptime
+        let frameSession=lastSubmittedSession.map{Double(PlaybackBoundaryIdentity.session($0))}
+        #if VISTA_DIAGNOSTICS
+        let sceneTrace=sceneExit ? exitLifetimeTrace:nil
+        #endif
+        func recordRetirement(_ phase:Int,ordinal:Int?=nil,outcome:DisplayRetirementJob.Outcome?=nil) {
+            #if VISTA_DIAGNOSTICS
+            var values:[LifecycleField:Double]=[.phase:Double(phase),.request:Double(jobID),.cause:sceneExit ? 1:2,
+                .durationMS:(ProcessInfo.processInfo.systemUptime-retirementStart)*1000]
+            if let frameSession {values[.session]=frameSession}
+            if let sceneTrace {values[.trace]=Double(sceneTrace)}
+            if let ordinal {values[.ordinal]=Double(ordinal)}
+            if let outcome {values[.outcome]=Double(outcome.rawValue)}
+            LifecycleDiagnostics.shared.record(.displayRetirement,values)
+            #endif
+        }
+        recordRetirement(1)
         job.onDeadline = { [weak self] in
-            guard let self,self.displayRetirementJob?.id==jobID else{return}
+            recordRetirement(5)
+            guard !sceneExit,let self,self.displayRetirementJob?.id==jobID,self.displayExitID==nil else{return}
             self.displayRetirementPending=nil
             self.error=VistaL10n.text("無法完成播放清理，請停止返回檔案列表。")
         }
+        job.onOperationReturned = { outcome in recordRetirement(6,outcome:outcome) }
         displayRetirementPending=nil
         let original=video,incarnation=displayRetirementIncarnation,existing=worker
         var targets:[AVSampleBufferVideoRenderer]=[video]
@@ -79,16 +150,20 @@ import VistaCore
         worker?.cancel()
         entity.isEnabled=false;entity.model=nil;sharedVideoMaterial=nil;stagedModel=nil
         heldPresentation=nil;configuredSettings=nil;blockedHoldInput=nil;blockedHoldFlow=nil
-        job.run { [weak self] in
+        // Retain the retiring owner while its actual operation runs, not just
+        // while any UI waiter waits. Only touch renderers captured above.
+        job.run { [self] in
             await existing?.value
-            guard let self,self.displayRetirementJob === job,
+            recordRetirement(2)
+            guard self.displayRetirementJob === job,
                   self.displayRetirementIncarnation==incarnation,self.video === original else{return .superseded}
-            for target in targets {
-                guard !job.expired else{return .timedOut}
+            for (index,target) in targets.enumerated() {
                 if self.displayRetirementFlushes.removed(target) {
+                    recordRetirement(7,ordinal:index+1)
                     continue
                 }
                 let tracked=self.displayRetirementFlushes.begin(target,remove:true)
+                recordRetirement(3,ordinal:index+1)
                 #if DEBUG
                 if let testIO=self.testIO {await testIO.flush(true)}
                 else {await target.flush(removingDisplayedImage:true)}
@@ -96,10 +171,10 @@ import VistaCore
                 await target.flush(removingDisplayedImage:true)
                 #endif
                 self.displayRetirementFlushes.end(tracked)
+                recordRetirement(4,ordinal:index+1)
             }
             guard self.displayRetirementJob === job,self.video === original,
                   self.displayRetirementIncarnation==incarnation else{return .superseded}
-            guard !job.expired else{return .timedOut}
             self.context.clearCaches();self.current=nil;self.samples.reset()
             self.video=AVSampleBufferVideoRenderer();self.maxEnqueuedByteCount=0;self.resetHoldByteEstimates()
             #if DEBUG
@@ -108,16 +183,21 @@ import VistaCore
             // Publish the bounded boundary before admitting a queued new owner.
             // A delayed deadline task must not permit enqueue and then report timeout.
             if job.result==nil {job.resolve(.completed)}
-            guard job.result == .completed || (job.result == .superseded && !job.expired) else{return .timedOut}
+            let admitDeferred=job.result == .completed || (job.result == .superseded && !job.expired)
             self.displayRetirementSealed=false
             let deferred=self.displayRetirementPending;self.displayRetirementPending=nil
-            if let deferred {self.submit(deferred.0,settings:deferred.1)}
+            if admitDeferred,self.displayExitID==nil,let deferred {self.submit(deferred.0,settings:deferred.1)}
             return .completed
         }
         return job
     }
 
-    func resetDisplayExitState(){displayExitID=nil}
+    func resetDisplayExitState(){
+        displayExitID=nil
+        #if VISTA_DIAGNOSTICS
+        exitLifetimeTrace=nil
+        #endif
+    }
 
     /// The last display owner gets the same exact-renderer removal as Next, but
     /// without holding up dismissal. Request zero is reserved here for scene exit.
@@ -153,14 +233,10 @@ import VistaCore
     }
     private func beginExitRetirement(timeout:Duration) {
         if #available(macOS 26.0,visionOS 26.0,*) {
-            let job=captureDisplayRetirement(request:0,timeout:timeout)
-            // Keep the exiting presenter alive until the bounded result. A view's
-            // State can be released immediately after immersive dismissal.
-            if job.result == .unavailable {stop()}
-            Task { @MainActor [self] in
-                _=await job.wait()
-                withExtendedLifetime(self) {}
-            }
+            let job=captureDisplayRetirement(request:0,timeout:timeout,sceneExit:true)
+            // Dismissal is independent of cleanup. The operation retains the old
+            // presenter and never makes the exit path wait for the renderer.
+            if job.result == .unavailable || job.result == .failed {stop()}
         } else {stop()}
     }
     private func retirementTrackedFlush(_ target:AVSampleBufferVideoRenderer,remove:Bool) async {

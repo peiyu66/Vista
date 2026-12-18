@@ -25,24 +25,33 @@ enum DisplayRetirementMode {
     private static var nextID:Int64=0
     let id:Int64,request:Int64,component:Int64,incarnation:Int64
     let deadline:ContinuousClock.Instant
+    private let warningOnly:Bool
+    private var deadlineReported=false
     private(set) var result:Outcome?
     private(set) var operationReturned=false
     var onDeadline:(@MainActor ()->Void)?
+    var onOperationReturned:(@MainActor (Outcome)->Void)?
     private var waiters:[CheckedContinuation<Outcome,Never>]=[]
     private var timer:Task<Void,Never>?
-    init(request:Int64,component:Int64,incarnation:Int64,mode:DisplayRetirementMode,timeout:Duration = .seconds(5)) {
+    init(request:Int64,component:Int64,incarnation:Int64,mode:DisplayRetirementMode,timeout:Duration = .seconds(5),warningOnly:Bool=false) {
         Self.nextID+=1;id=Self.nextID;self.request=request;self.component=component
         self.incarnation=incarnation
+        self.warningOnly=warningOnly
         deadline=ContinuousClock.now.advanced(by:timeout)
         let deadline=self.deadline
         timer=Task { @MainActor [weak self] in
             do {try await ContinuousClock().sleep(until:deadline)}catch{return}
             guard let self,!self.operationReturned else{return}
-            self.onDeadline?()
-            if self.result==nil {self.resolve(.timedOut)}
+            self.reportDeadline()
         }
     }
-    var expired:Bool {ContinuousClock.now>=deadline || result == .timedOut}
+    private func reportDeadline() {
+        guard !deadlineReported else{return}
+        deadlineReported=true
+        onDeadline?()
+        if !warningOnly && result==nil {resolve(.timedOut)}
+    }
+    var expired:Bool {(!warningOnly && ContinuousClock.now>=deadline) || result == .timedOut}
     func resolve(_ outcome:Outcome) {
         guard result==nil else{return}
         // An overdue completion cannot win merely because the timer was scheduled late.
@@ -55,9 +64,11 @@ enum DisplayRetirementMode {
         Task { @MainActor [weak self] in
             let outcome=await operation()
             guard let self else{return}
+            if ContinuousClock.now>=self.deadline {self.reportDeadline()}
             self.operationReturned=true
             self.timer?.cancel();self.timer=nil;self.onDeadline=nil
             if self.result==nil {self.resolve(outcome)}
+            self.onOperationReturned?(outcome);self.onOperationReturned=nil
         }
     }
     func wait()async->Outcome {
@@ -70,6 +81,15 @@ enum DisplayRetirementMode {
         }
     }
 }
+
+#if VISTA_DIAGNOSTICS || VISTA_DISPLAY_RETIREMENT_TEST
+/// A diagnostic probe never extends the lifetime it observes.
+@MainActor final class DisplayExitWeakWitness<Value:AnyObject> {
+    weak var value:Value?
+    init(_ value:Value?) {self.value=value}
+    var isAlive:Bool {value != nil}
+}
+#endif
 
 /// Records completed remove-image flushes against the exact object's enqueue serial.
 /// Weak entries cannot keep old renderers alive; an immediate flush is not completion.

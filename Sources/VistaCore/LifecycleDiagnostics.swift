@@ -12,6 +12,7 @@ public enum LifecycleEvent:String,Codable,Sendable {
     case taskCreated,taskEntered,taskExited,providerWillCall,providerEntered,providerExited
     case sessionLookup,sessionReused,sessionCreateRequested,cacheMiss,recoveryStage
     case apiStart,apiReturned,apiError,directoryMappingDone,cacheHit,readerClosed,disconnectRequested
+    case displayRetirement,displayExitLifetime,nativeVideoOutput
     case playbackBoundary,playbackSourceRecovery,playbackAudioBoundary,videoRecenter,progressInput,progressVisibility
 }
 public enum LifecycleField:String,Codable,Sendable {
@@ -30,6 +31,7 @@ public enum LifecycleField:String,Codable,Sendable {
     case scope,phase,previousPhase,notification,navigation,request,parentRequest,session,operation,outcome
     case errorDomain,errorCode,errorOrigin,timeout,durationMS,sampledStart,sourceKind,generation,active,cancelled
     case smbStatus
+    case aliveMask,sceneMask,parentMask
     case trace,epoch,cause,detail,playing,paused,preparing,frameAvailable,requiresFlush,rendererFailed,acceptsSamples,pending,worker,ticket
     case entryCount,pageEntryCount,listingRevision
     case poseQueries,poseMissing,poseUntracked,poseInvalid,poseState
@@ -167,7 +169,7 @@ public final class LifecycleDiagnostics:@unchecked Sendable {
         switch event {
         case .processStart,.scenePhase,.browseIntent,.cancelRequested,.requestStart,
              .taskCreated,.taskEntered,.taskExited,.sessionLookup,.sessionReused,.sessionCreateRequested,
-             .cacheHit,.cacheMiss,.directoryMappingDone,.resultApplied,.resultDiscarded,.requestError,.recoveryStage,.playbackBoundary,.playbackSourceRecovery,.playbackAudioBoundary:
+             .cacheHit,.cacheMiss,.directoryMappingDone,.resultApplied,.resultDiscarded,.requestError,.recoveryStage,.displayRetirement,.displayExitLifetime,.nativeVideoOutput,.playbackBoundary,.playbackSourceRecovery,.playbackAudioBoundary:
             return true
         case .providerWillCall,.providerEntered,.providerExited,.apiStart,.apiReturned,.apiError:
             return [1.0,2.0,3.0].contains(fields[LifecycleField.operation.rawValue] ?? 0)

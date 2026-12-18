@@ -91,6 +91,13 @@ private struct ControllerBackgroundTarget:Component {}
         let callback = onStop
         onStop = nil; onCancelNavigation = nil; onNext = nil; onPrevious = nil; onReplay = nil; onFormatChanged = nil; onClearFormat = nil; canClearFormat=false
         openRequest = nil; hideTask?.cancel(); hideTask = nil
+        // This is a true view/session exit, not the stop used during navigation.
+        #if os(visionOS)
+        player?.displayRetirementCapture=nil
+        #endif
+        #if VISTA_VLC_CANDIDATE
+        player?.vlcPresentationDrain=nil
+        #endif
         player?.stop(); player = nil; active = false; opening = false; testPattern = false
         controlsVisible = true; settingsVisible = false; diagnosticsVisible = false; advancing = false; stopping = false
         scrubbing = false; movingControls = false; controlsOffset = .zero
@@ -252,8 +259,8 @@ struct VRImmersiveView: View {
     }()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var controlVisual=ControllerVisualState()
-    @State private var scrubPosition=0.0
-    @State private var scrubInteraction=PlaybackScrubInteraction()
+    @State private var progressState=VRPlaybackProgressState()
+    @State private var panelLifetime=VRPlaybackPanelLifetime()
     @State private var draggingControls = false
     @GestureState private var moveGestureActive=false
     @State private var moveGestureSerial:UInt64=0
@@ -310,7 +317,8 @@ struct VRImmersiveView: View {
                     playerControls
                         .onGeometryChange3D(for:ControllerAttachmentGeometry.self,of:{proxy in
                             ControllerAttachmentGeometry(proxy:proxy)
-                        },action:{value in
+                        },action:{[weak controlVisual = controlVisual] value in
+                            guard let controlVisual else{return}
                             controlVisual.attachmentGeometry=value
                             controlVisual.attachmentChanged=CACurrentMediaTime()
                             controlVisual.attachmentRevision &+= 1
@@ -437,8 +445,8 @@ struct VRImmersiveView: View {
             }.buttonStyle(.plain).hoverEffect(.highlight)
         }
     }
-    private var previousVideoButton:some View {
-        compactPlaybackButton(action:{presentation.onPrevious?();presentation.holdControls()}) {Image(systemName:"backward.end.fill")}
+    private func previousVideoButton(action:@escaping ()->Void)->some View {
+        compactPlaybackButton(action:action) {Image(systemName:"backward.end.fill")}
             .accessibilityLabel(VistaL10n.text("上一個影片")).accessibilityIdentifier("immersivePrevious")
             .disabled(!presentation.canGoBack || presentation.advancing)
     }
@@ -527,10 +535,10 @@ struct VRImmersiveView: View {
             playbackBoundaries.observeFrame(presentation.player)
             #if VISTA_VLC_CANDIDATE
             if let player=presentation.player {
-                let retiringPresenter=systemRenderer
-                player.displayRetirementCapture = { [weak player,weak retiringPresenter] request in
-                    if #available(visionOS 26.0,*),let player,let retiringPresenter,presentation.player === player {
-                        if let frame=player.pixelFrame,!SystemVideoSamples.supports(frame,settings:presentation.videoSettings) {
+                let retiringPresenter=systemRenderer,customPresenter=renderer,scene=presentation
+                player.displayRetirementCapture = { [weak player,weak retiringPresenter,weak scene] request in
+                    if #available(visionOS 26.0,*),let player,let retiringPresenter,let scene,scene.player === player {
+                        if let frame=player.pixelFrame,!SystemVideoSamples.supports(frame,settings:scene.videoSettings) {
                             let job=DisplayRetirementJob(request:request,component:1,incarnation:0,
                                 mode:DisplayRetirementMode.selected)
                             job.resolve(.completed);return job
@@ -539,17 +547,17 @@ struct VRImmersiveView: View {
                     }
                     let job=DisplayRetirementJob(request:request,component:1,incarnation:0,
                         mode:DisplayRetirementMode.selected)
-                    job.resolve((presentation.player === player) ? .completed:.superseded);return job
+                    job.resolve((player != nil && scene?.player === player) ? .completed:.superseded);return job
                 }
                 let ownerGeneration=player.playbackGeneration
-                player.vlcPresentationDrain = { [weak player] preserve in
-                    guard let player,presentation.player === player,
+                player.vlcPresentationDrain = { [weak player,weak retiringPresenter,weak customPresenter,weak scene] preserve in
+                    guard let player,let retiringPresenter,let customPresenter,scene?.player === player,
                           player.playbackGeneration==ownerGeneration else{throw CancellationError()}
                     let blockedInput=player.pixelFrame
-                    await systemRenderer.stopAndDrain(preservingPresentedImage:preserve,blockedInput:blockedInput)
-                    guard presentation.player === player,player.playbackGeneration==ownerGeneration else{throw CancellationError()}
-                    await renderer.stopAndDrain(preservingPresentedImage:preserve,blockedInput:blockedInput)
-                    guard presentation.player === player,player.playbackGeneration==ownerGeneration else{throw CancellationError()}
+                    await retiringPresenter.stopAndDrain(preservingPresentedImage:preserve,blockedInput:blockedInput)
+                    guard scene?.player === player,player.playbackGeneration==ownerGeneration else{throw CancellationError()}
+                    await customPresenter.stopAndDrain(preservingPresentedImage:preserve,blockedInput:blockedInput)
+                    guard scene?.player === player,player.playbackGeneration==ownerGeneration else{throw CancellationError()}
                 }
             }
             #endif
@@ -663,6 +671,7 @@ struct VRImmersiveView: View {
             }
         }
         .onAppear{
+            panelLifetime.activate()
             systemRenderer.resetDisplayExitState()
             presentation.player?.setPlaybackSceneActive(scenePhase == .active)
             playbackBoundaries.begin(1)
@@ -671,12 +680,20 @@ struct VRImmersiveView: View {
             playbackBoundaries.record(.sceneReturned,player:presentation.player,fields:[.outcome:scenePhase.diagnosticValue,.active:scenePhase == .active ? 1:0])
         }
         .onDisappear {
+            panelLifetime.invalidate()
             controlVisual.poseDetailTask?.cancel();controlVisual.poseDetailTask=nil
             ControllerSynchronizedProbe.shared.stop()
             playbackBoundaries.begin(5)
             playbackBoundaries.record(.stopEntered,player:presentation.player)
             defer {playbackBoundaries.record(.stopReturned,player:presentation.player)}
             LifecycleDiagnostics.shared.record(.viewDisappear,[.scope:2])
+            #if VISTA_DIAGNOSTICS
+            if #available(visionOS 26.0,*) {
+                systemRenderer.observeExitLifetime(placement:placement,controlsAnchor:controlsAnchor,
+                    controllerReference:controllerReference,attachment:controlEntity,customVideoEntity:renderer.entity,
+                    oldPlayer:presentation.player)
+            }
+            #endif
             cancelControllerResetSample();finishMoveGesture(normalRelease:false,reason:6)
             presentation.calibration.cancel()
             controlVisual.fadeTask?.cancel();controlVisual.fadeTask=nil
@@ -685,10 +702,25 @@ struct VRImmersiveView: View {
             controlVisual.dragPointer=nil;draggingControls=false
             presentation.player?.setPlaybackSceneActive(false)
             renderer.stop()
+            systemRenderer.onRecoverableInterruption=nil
             systemRenderer.retireDisplayOnExit()
+            #if VISTA_DIAGNOSTICS
+            detachRetiredScene()
+            #endif
             presentation.finishSession()
         }
     }
+    #if VISTA_DIAGNOSTICS
+    /// B only: detach this disappearing view's own RealityKit hierarchy.
+    /// A view can already be out of the scene while its video nodes still have a parent.
+    /// The previous renderer cleanup continues independently with its captured targets.
+    private func detachRetiredScene() {
+        for node in [systemRenderer.entity,renderer.entity,controlEntity,placement,controlsAnchor,controllerReference] as [Entity?] {
+            guard let node,node.parent != nil || node.scene != nil else{continue}
+            node.removeFromParent()
+        }
+    }
+    #endif
     private var submittedAccessibilityValue:String {
         #if VISTA_SYSTEM_VIDEO_EXPERIMENT
         return (renderer.ready || systemRenderer.ready) ? VistaL10n.text("影格已提交"):VistaL10n.text("準備影像")
@@ -748,17 +780,11 @@ struct VRImmersiveView: View {
             .allowsHitTesting(false).hoverEffectDisabled()
     }
     @ViewBuilder private var playerControls: some View {
+        let panel=VRPlaybackPanelActions(presentation:presentation,lifetime:panelLifetime,
+            dismiss:{[dismiss] in await dismiss()})
         VStack(spacing: 12) {
             HStack(alignment:.top,spacing:8) {
-                compactPlaybackButton(borderlessFootprint:false,action:{
-                    guard !presentation.stopping else { return }
-                    presentation.stopping = true
-                    presentation.onCancelNavigation?()
-                    presentation.player?.stop()
-                    Task {
-                        await dismiss(); presentation.finishSession()
-                    }
-                }) { Image(systemName:"chevron.backward") }
+                compactPlaybackButton(borderlessFootprint:false,action:panel.stop) { Image(systemName:"chevron.backward") }
                 .accessibilityLabel(VistaL10n.text("停止並返回瀏覽")).accessibilityIdentifier("immersiveStop")
                 .disabled(presentation.stopping).frame(height:44)
                 HStack(alignment:.top,spacing:0) {
@@ -791,33 +817,30 @@ struct VRImmersiveView: View {
             if let player = presentation.player {
                 playbackProgress(player)
                 HStack(spacing: 16) {
-                    previousVideoButton
-                    compactPlaybackButton(action:{ presentation.revealControls(); player.resetSpeed() }) { Text("1×").monospacedDigit() }
+                    previousVideoButton(action:panel.previous)
+                    compactPlaybackButton(action:panel.resetSpeed) { Text("1×").monospacedDigit() }
                         .accessibilityLabel(VistaL10n.text("恢復 1 倍速")).accessibilityIdentifier("immersiveBack")
                         .disabled(!player.canResetSpeed || presentation.advancing || presentation.requiresFormatConfirmation)
-                    compactPlaybackButton(action:{
-                        if player.isPlaying { player.togglePause() } else { presentation.onReplay?() }
-                        presentation.revealControls()
-                    }) { Image(systemName: player.isPlaying && !player.isPaused ? "pause.fill" : "play.fill") }
+                    compactPlaybackButton(action:panel.togglePlayback) { Image(systemName: player.isPlaying && !player.isPaused ? "pause.fill" : "play.fill") }
                         .accessibilityLabel(player.isPlaying && !player.isPaused ? VistaL10n.text("暫停") : VistaL10n.text("播放"))
                         .accessibilityIdentifier("immersivePause")
                         .disabled(player.isPreparing || presentation.advancing || presentation.requiresFormatConfirmation)
-                    compactPlaybackButton(action:{ presentation.revealControls(); player.increaseSpeed() }) { Image(systemName:"forward.fill") }
+                    compactPlaybackButton(action:panel.increaseSpeed) { Image(systemName:"forward.fill") }
                         .accessibilityLabel(VistaL10n.text("加速 0.5 倍")).accessibilityIdentifier("immersiveForward")
                         .accessibilityHint(VistaL10n.text("最高 %@ 倍速，依影片支援能力開放" , String(describing: PlaybackSpeedStatus.upperLimit)))
                         .disabled(!player.canIncreaseSpeed || presentation.advancing || presentation.requiresFormatConfirmation)
                         .overlay(alignment:.bottom) {
                             speedStatusBelowButton.alignmentGuide(.bottom) {$0[.top]-4}
                         }
-                    compactPlaybackButton(action:{ presentation.onNext?(); presentation.holdControls() }) { Image(systemName: "forward.end.fill") }
+                    compactPlaybackButton(action:panel.next) { Image(systemName: "forward.end.fill") }
                         .accessibilityLabel(VistaL10n.text("下一個影片")).accessibilityIdentifier("immersiveNext")
                         .disabled(!presentation.canAdvance || presentation.advancing)
-                    compactPlaybackButton(action:{ presentation.settingsVisible.toggle(); presentation.revealControls() }) { Image(systemName: "slider.horizontal.3") }
+                    compactPlaybackButton(action:panel.toggleSettings) { Image(systemName: "slider.horizontal.3") }
                         .accessibilityLabel(VistaL10n.text("影片格式設定")).accessibilityIdentifier("immersiveSettings")
                 }.buttonStyle(.borderless).font(.title3).disabled(presentation.stopping || presentation.scrubbing)
                     .padding(.bottom,speedStatusLineHeight+4)
                 #if DEBUG && VISTA_DIAGNOSTIC_UI
-                Button(VistaL10n.text("效能診斷")) {presentation.diagnosticsVisible.toggle();presentation.holdControls();if !presentation.diagnosticsVisible {presentation.scheduleHide()}}
+                Button(VistaL10n.text("效能診斷"),action:panel.toggleDiagnostics)
                     .accessibilityIdentifier("playbackDiagnostics")
                 if presentation.diagnosticsVisible {
                     Text("Vista \(Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "?") (\(Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "?"))\n" + player.diagnosticsText + "\n" + player.preparationText)
@@ -830,9 +853,9 @@ struct VRImmersiveView: View {
             }
             if presentation.settingsVisible || presentation.requiresFormatConfirmation {
                 Divider()
-                VRSettingsView(presentation: presentation) { presentation.onFormatChanged?(); presentation.holdControls() }
+                VRSettingsView(presentation:presentation,edited:panel.changeFormat)
                 if presentation.requiresFormatConfirmation {
-                    Button(VistaL10n.text("使用目前格式並播放")) { presentation.onFormatChanged?(); presentation.onReplay?() }
+                    Button(VistaL10n.text("使用目前格式並播放"),action:panel.confirmFormat)
                         .accessibilityIdentifier("immersiveConfirmFormat")
                 }
                 angleRuler(vertical:false).padding(.leading,56)
@@ -840,9 +863,7 @@ struct VRImmersiveView: View {
                     angleRuler(vertical:true)
                     ZStack {
                     ringControl(VistaL10n.text("重設影片方向"), angle: -90, outer: true, identifier: "recenterVideo", hint: VistaL10n.text("以目前觀看方向重新置中影片，成功後清除自動補償與手動轉向；也可長按影片背景"), action:resetVideoDirection).disabled(!canAdjustManualDirection)
-                    ringControl(VistaL10n.text("重設\n影片格式"), angle: -165, outer: true, identifier: "clearVRFormat", hint: VistaL10n.text("清除此片保存格式，不重設方向或控制器位置")) {
-                        presentation.onClearFormat?(); presentation.holdControls()
-                    }.disabled(!presentation.canClearFormat || presentation.advancing)
+                    ringControl(VistaL10n.text("重設\n影片格式"), angle: -165, outer: true, identifier: "clearVRFormat", hint: VistaL10n.text("清除此片保存格式，不重設方向或控制器位置"),action:panel.clearFormat).disabled(!presentation.canClearFormat || presentation.advancing)
                         .opacity(!presentation.canClearFormat || presentation.advancing ? 0.35:1)
                         .hoverEffectDisabled(!presentation.canClearFormat || presentation.advancing)
                     ringControl(VistaL10n.text("重設\n控制器\n位置"), angle: -15, outer: true, identifier: "resetControllerPosition", hint: VistaL10n.text("也可雙擊影片背景"), action: resetControllerPosition)
@@ -888,7 +909,7 @@ struct VRImmersiveView: View {
             .glassBackgroundEffect()
             .allowsHitTesting(presentation.controlsVisible)
             .accessibilityHidden(!presentation.controlsVisible)
-            .onHover { hovering in if hovering { presentation.holdControls() } else { presentation.scheduleHide() } }
+            .onHover(perform:panel.hover)
     }
     private var angleReadoutAvailable:Bool {
         canAdjustManualDirection && presentation.controlsVisible && !presentation.stopping &&
@@ -902,7 +923,7 @@ struct VRImmersiveView: View {
         let segment=RemoteRingSegment(inner:outer ? 104:43,outer:outer ? 160:94,angle:angle,span:outer ? (angle == -90 ? 80:70):90,gap:10)
         let bounds=segment.globalPath.boundingRect
         let anchor=segment.labelPoint
-        return Button {action();presentation.holdControls()} label: {
+        return Button { [weak presentation = presentation] in action();presentation?.holdControls() } label: {
             Group {
                 if outer {Text(title).font(.caption).multilineTextAlignment(.center).fixedSize(horizontal:false,vertical:true)}
                 else {Image(systemName:title).font(.body)}
@@ -926,53 +947,26 @@ struct VRImmersiveView: View {
             .accessibilityHint(VistaL10n.text("每次調整15度"))
     }
     private func cancelScrubInteraction() {
-        scrubInteraction.cancel();presentation.scrubbing=false
+        progressState.interaction.cancel();presentation.scrubbing=false
     }
     private func synchronizeScrubOwner() {
-        scrubInteraction.retainOnly(owner:presentation.player?.playbackGeneration)
-        presentation.scrubbing=scrubInteraction.isActive
+        progressState.interaction.retainOnly(owner:presentation.player?.playbackGeneration)
+        presentation.scrubbing=progressState.interaction.isActive
     }
     @ViewBuilder private func playbackProgress(_ player:PlaybackController)->some View {
         let duration=PlaybackProgress.duration(player.trackInfo?.duration)
         let scrubOwner=player.playbackGeneration
         let enabled=duration != nil && (!player.isPreparing || player.canRetargetPendingSeek) && !presentation.advancing && !presentation.stopping && !presentation.requiresFormatConfirmation
+        let callbacks=VRPlaybackProgressCallbacks(player:player,presentation:presentation,
+            visuals:controlVisual,state:progressState,owner:scrubOwner,duration:duration,enabled:enabled)
         HStack(spacing:10) {
-            Text(PlaybackProgress.time(presentation.scrubbing ? scrubPosition:player.progressPosition))
+            Text(PlaybackProgress.time(presentation.scrubbing ? progressState.position:player.progressPosition))
                 .accessibilityIdentifier("playbackElapsed")
-            CompactPlaybackProgress(value:Binding(get:{presentation.scrubbing ? scrubPosition:PlaybackProgress.clamp(player.progressPosition,duration:duration)},set:{value in
-                guard presentation.player === player,player.playbackGeneration==scrubOwner else{return}
-                scrubInteraction.update(value,owner:scrubOwner,initialPosition:PlaybackProgress.clamp(player.progressPosition,duration:duration),syncIndex:player.activeSyncIndex,indexState:player.scrubIndexDiagnosticState)
-                if !presentation.scrubbing {
-                    presentation.scrubbing=true;presentation.holdControls()
-                }
-                scrubPosition=scrubInteraction.position
-            }),in:0...(duration ?? 1),onEditingChanged:{ editing,request in
-                guard presentation.player === player,player.playbackGeneration==scrubOwner else{
-                    VRProgressInputSession.gate(request:request,mask:(presentation.player === player ? 0:1) | (player.playbackGeneration==scrubOwner ? 0:2),editing:editing);return
-                }
-                if editing {
-                    scrubInteraction.begin(owner:scrubOwner,position:PlaybackProgress.clamp(player.progressPosition,duration:duration),syncIndex:player.activeSyncIndex,indexState:player.scrubIndexDiagnosticState)
-                    if !presentation.scrubbing {scrubPosition=PlaybackProgress.clamp(player.progressPosition,duration:duration)}
-                    presentation.scrubbing=true;presentation.holdControls()
-                }
-                else {
-                    let target=scrubInteraction.finishSelection(owner:scrubOwner);presentation.scrubbing=false
-                    let gate=(target == nil ? 4:0) | (enabled ? 0:8) | (presentation.active ? 0:16) | (presentation.stopping ? 32:0) | (presentation.player === player ? 0:1)
-                    VRProgressInputSession.gate(request:request,mask:gate,editing:false)
-                    if let target,enabled,presentation.active,!presentation.stopping,presentation.player === player {player.seek(from:target)}
-                    presentation.revealControls()
-                }
-            },onCancelled:{
-                if scrubInteraction.owner==scrubOwner {cancelScrubInteraction()}
-            },diagnosticContext:{
-                (presentation.player === player && player.playbackGeneration==scrubOwner ? 2:0)
-                | (presentation.active ? 4:0) | (presentation.controlsVisible ? 8:0) | (presentation.movingControls ? 16:0)
-                | (presentation.stopping ? 32:0) | (player.isPreparing ? 64:0) | (duration != nil ? 128:0)
-                | (controlEntity?.isEnabledInHierarchy == true ? 256:0)
-                | (presentation.player === player ? 512:0) | (player.playbackGeneration==scrubOwner ? 1024:0)
-            }).disabled(!enabled)
+            CompactPlaybackProgress(value:Binding(get:{callbacks.value},set:callbacks.update),in:0...(duration ?? 1),
+                onEditingChanged:callbacks.edit, onCancelled:callbacks.cancel, diagnosticContext:{callbacks.diagnosticContext})
+                .disabled(!enabled)
                 .id(scrubOwner)
-                .onDisappear {if scrubInteraction.owner==scrubOwner {cancelScrubInteraction()}}
+                .onDisappear(perform:callbacks.cancel)
                 .accessibilityLabel(VistaL10n.text("播放進度"))
                 .accessibilityIdentifier("playbackSeek")
                 .accessibilityHint(VistaL10n.text("拖曳後放開以跳轉。"))
@@ -1624,6 +1618,145 @@ struct VRImmersiveView: View {
             controlVisual.recenterAppliedTrace=result.trace.id
             result.trace.record(.placementApplied,fields:[.active:scenePhase == .active ? 1:0,.available:placement.scene == nil ? 0:1])
         }
+    }
+}
+
+// Scene-bound commands for the playback panel. Its SwiftUI host can retain
+// these methods after disappearance, but never the renderer or PlaybackView.
+@MainActor @Observable private final class VRPlaybackPanelLifetime {
+    private(set) var token:UUID?=UUID()
+    func activate() { if token==nil {token=UUID()} }
+    func invalidate() {token=nil}
+}
+
+@MainActor private final class VRPlaybackPanelActions {
+    private weak var presentation:VRPresentation?
+    private weak var player:PlaybackController?
+    private weak var lifetime:VRPlaybackPanelLifetime?
+    private let sceneToken:UUID?
+    private let owner:UUID?
+    private let hadPlayer:Bool
+    private let dismiss:@MainActor () async -> Void
+
+    init(presentation:VRPresentation,lifetime:VRPlaybackPanelLifetime,dismiss:@escaping @MainActor () async -> Void) {
+        self.presentation=presentation;self.lifetime=lifetime;sceneToken=lifetime.token
+        let current=presentation.player
+        player=current;owner=current?.playbackGeneration;hadPlayer=current != nil
+        self.dismiss=dismiss
+    }
+    private var sameSession:VRPresentation? {
+        guard let sceneToken,lifetime?.token==sceneToken,let presentation else{return nil}
+        if hadPlayer {
+            guard let player,presentation.player === player else{return nil}
+        } else if presentation.player != nil {return nil}
+        return presentation
+    }
+    private var current:VRPresentation? {
+        guard let scene=sameSession,player?.playbackGeneration==owner else{return nil}
+        return scene
+    }
+    func stop() {
+        guard let scene=current,!scene.stopping else{return}
+        scene.stopping=true
+        scene.onCancelNavigation?()
+        scene.player?.stop()
+        Task { [self] in
+            guard sameSession?.stopping==true else{return}
+            await dismiss()
+            // Disappearance already calls finishSession. Never finish a new
+            // scene, or require the pre-stop generation after stop advanced it.
+            if let scene=sameSession,scene.stopping {scene.finishSession()}
+        }
+    }
+    func previous() {guard let scene=current else{return};scene.onPrevious?();scene.holdControls()}
+    func next() {guard let scene=current else{return};scene.onNext?();scene.holdControls()}
+    func resetSpeed() {guard let scene=current,let player else{return};scene.revealControls();player.resetSpeed()}
+    func increaseSpeed() {guard let scene=current,let player else{return};scene.revealControls();player.increaseSpeed()}
+    func togglePlayback() {
+        guard let scene=current,let player else{return}
+        if player.isPlaying {player.togglePause()} else {scene.onReplay?()}
+        scene.revealControls()
+    }
+    func toggleSettings() {guard let scene=current else{return};scene.settingsVisible.toggle();scene.revealControls()}
+    func toggleDiagnostics() {
+        guard let scene=current else{return}
+        scene.diagnosticsVisible.toggle();scene.holdControls()
+        if !scene.diagnosticsVisible {scene.scheduleHide()}
+    }
+    func changeFormat() {guard let scene=current else{return};scene.onFormatChanged?();scene.holdControls()}
+    func confirmFormat() {guard let scene=current else{return};scene.onFormatChanged?();scene.onReplay?()}
+    func clearFormat() {guard let scene=current else{return};scene.onClearFormat?();scene.holdControls()}
+    func hover(_ hovering:Bool) {
+        guard let scene=current else{return}
+        if hovering {scene.holdControls()} else {scene.scheduleHide()}
+    }
+}
+
+// The attachment's host can outlive its scene. Its stored callbacks must not
+// retain the immersive View (with its renderers) or the old playback session.
+@MainActor @Observable private final class VRPlaybackProgressState {
+    var position=0.0
+    var interaction=PlaybackScrubInteraction()
+}
+
+@MainActor private final class VRPlaybackProgressCallbacks {
+    private weak var player:PlaybackController?
+    private weak var presentation:VRPresentation?
+    private weak var visuals:ControllerVisualState?
+    private let state:VRPlaybackProgressState
+    private let owner:UUID
+    private let duration:Double?
+    private let enabled:Bool
+
+    init(player:PlaybackController,presentation:VRPresentation,visuals:ControllerVisualState,
+         state:VRPlaybackProgressState,owner:UUID,duration:Double?,enabled:Bool) {
+        self.player=player;self.presentation=presentation;self.visuals=visuals
+        self.state=state;self.owner=owner;self.duration=duration;self.enabled=enabled
+    }
+    var value:Double {
+        guard let player,let presentation,presentation.player === player,player.playbackGeneration==owner else{return 0}
+        return presentation.scrubbing ? state.position:PlaybackProgress.clamp(player.progressPosition,duration:duration)
+    }
+    func update(_ value:Double) {
+        guard let player,let presentation,presentation.player === player,player.playbackGeneration==owner else{return}
+        state.interaction.update(value,owner:owner,initialPosition:PlaybackProgress.clamp(player.progressPosition,duration:duration),
+            syncIndex:player.activeSyncIndex,indexState:player.scrubIndexDiagnosticState)
+        if !presentation.scrubbing {
+            presentation.scrubbing=true;presentation.holdControls()
+        }
+        state.position=state.interaction.position
+    }
+    func edit(_ editing:Bool,_ request:UInt64) {
+        guard let player,let presentation,presentation.player === player,player.playbackGeneration==owner else{
+            VRProgressInputSession.gate(request:request,mask:(player != nil && presentation?.player === player ? 0:1)
+                | (player?.playbackGeneration==owner ? 0:2),editing:editing);return
+        }
+        if editing {
+            let position=PlaybackProgress.clamp(player.progressPosition,duration:duration)
+            state.interaction.begin(owner:owner,position:position,syncIndex:player.activeSyncIndex,indexState:player.scrubIndexDiagnosticState)
+            if !presentation.scrubbing {state.position=position}
+            presentation.scrubbing=true;presentation.holdControls()
+        } else {
+            let target=state.interaction.finishSelection(owner:owner);presentation.scrubbing=false
+            let gate=(target == nil ? 4:0) | (enabled ? 0:8) | (presentation.active ? 0:16) | (presentation.stopping ? 32:0)
+            VRProgressInputSession.gate(request:request,mask:gate,editing:false)
+            if let target,enabled,presentation.active,!presentation.stopping {player.seek(from:target)}
+            presentation.revealControls()
+        }
+    }
+    func cancel() {
+        guard state.interaction.owner==owner else{return}
+        state.interaction.cancel();presentation?.scrubbing=false
+    }
+    var diagnosticContext:Int {
+        let samePlayer=player != nil && presentation?.player === player
+        let sameOwner=player?.playbackGeneration==owner
+        return (samePlayer && sameOwner ? 2:0)
+            | (presentation?.active == true ? 4:0) | (presentation?.controlsVisible == true ? 8:0)
+            | (presentation?.movingControls == true ? 16:0) | (presentation?.stopping == true ? 32:0)
+            | (player?.isPreparing == true ? 64:0) | (duration != nil ? 128:0)
+            | (visuals?.entity?.isEnabledInHierarchy == true ? 256:0)
+            | (samePlayer ? 512:0) | (sameOwner ? 1024:0)
     }
 }
 
