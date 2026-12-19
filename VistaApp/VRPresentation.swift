@@ -61,7 +61,7 @@ private struct ControllerBackgroundTarget:Component {}
         guard active, navigationVisibility == nil, !movingControls, !scrubbing, message == nil, !testPattern, !settingsVisible, !diagnosticsVisible, !requiresFormatConfirmation, !advancing,
               let player, player.isPlaying, !player.isPaused, !player.isPreparing, player.speedStatus.selected <= 1 else { return }
         hideTask = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
             guard let self, !Task.isCancelled, self.active, self.navigationVisibility == nil, !self.settingsVisible, !self.diagnosticsVisible,
                   !self.requiresFormatConfirmation, !self.advancing, !self.scrubbing,
                   self.player?.isPlaying == true, self.player?.isPaused == false,
