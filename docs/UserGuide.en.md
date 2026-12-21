@@ -28,6 +28,8 @@ Choose 180°, 360°, or centered equidistant fisheye projection, and mono, side-
 
 ## Controller and viewing direction
 
+Starting in Vista 1.0.3, the controller automatically hides after about five seconds of inactivity during normal playback.
+
 Tap the background once to show or hide the controller, double-tap to return the controller to its default position, and pinch and hold to reset the video direction. Grab the bottom drag bar to move the controller. Look at the control you want to use: the timeline thumb seeks within the video, while the bottom drag bar moves the controller.
 
 Returning the controller to its default position samples the headset’s current position and orientation again, supporting changes between sitting and reclining. Resetting the video direction is separate from repositioning the controller; resetting video angles only clears the direction offsets. Looking upward beyond the configured threshold applies a viewing adjustment. This does not identify your body posture.
